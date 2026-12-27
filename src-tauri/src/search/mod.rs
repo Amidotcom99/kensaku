@@ -1464,6 +1464,12 @@ impl SearchDispatcher {
                 .copied()
                 .filter(|(kind, _)| *kind == FieldKind::Name)
                 .collect();
+            let path_terms: Vec<String> = parsed
+                .terms
+                .iter()
+                .filter(|term| !term.is_regex && matches!(term.field, TermField::Path))
+                .map(|term| term.text.to_lowercase())
+                .collect();
             let exact_candidates = candidates.len();
             let folded_limit = if exact_candidates >= limit {
                 folded_mix_limit(limit)
@@ -1510,6 +1516,14 @@ impl SearchDispatcher {
                     };
                     if !candidate_set.contains(orig_idx) {
                         continue;
+                    }
+                    // `path:` is a query term, not a metadata filter, so the
+                    // candidate set does not enforce it.
+                    if !path_terms.is_empty() {
+                        let path = cm.path.to_string_lossy().to_lowercase();
+                        if !path_terms.iter().all(|term| path.contains(term)) {
+                            continue;
+                        }
                     }
                     // Exact content-tier hits (including regex matches) must
                     // not consume a folded slot or receive extra RRF weight.
@@ -2890,6 +2904,48 @@ mod tests {
             types.contains(&(helper, MatchType::ContentFolded)),
             "folded hit must not be excluded by token-only membership: {types:?}"
         );
+    }
+
+    #[test]
+    fn folded_content_respects_path_terms() {
+        let temp = temp_index("folded-path");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let inside = "/tmp/kensaku/folded-path/projects/a.txt";
+        let outside = "/tmp/kensaku/folded-path/other/b.txt";
+        for (id, path, name) in [(1, inside, "a.txt"), (2, outside, "b.txt")] {
+            index
+                .add_or_update(
+                    Path::new(path),
+                    name,
+                    "Confirmation of Enrolment",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .unwrap();
+            db.upsert(&entry(id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "path:Projects content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let folded: Vec<&str> = response
+            .results
+            .iter()
+            .filter(|result| result.match_type == MatchType::ContentFolded)
+            .map(|result| result.path.as_str())
+            .collect();
+        assert!(!folded.contains(&outside), "{folded:?}");
+        assert!(response.results.iter().any(|result| result.path == inside));
     }
 
     #[test]

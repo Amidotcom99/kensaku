@@ -88,6 +88,7 @@ function putSnippet(
 function App() {
   const { t } = useTranslation("search");
   const { t: tc } = useTranslation("common");
+  const { t: tr } = useTranslation("results");
   const { t: te } = useTranslation("errors");
   const { t: ts } = useTranslation("settings");
   /* Apply the persisted/auto language once at the root. Settings has its own
@@ -609,7 +610,7 @@ function App() {
       if (added === 0) setExhaustedKey(requestKey);
     } catch (err) {
       console.error("Load more error:", err);
-      setExhaustedKey(requestKey);
+      if (resultsGenRef.current === requestGen) setExhaustedKey(requestKey);
     } finally {
       loadingRef.current = false;
       setLoadingMore(false);
@@ -1631,6 +1632,8 @@ function App() {
                         />
                       </div>
                     </div>
+                  ) : filterPending ? (
+                    <p role="status" className="t-meta px-4 py-3 text-muted">{tr("loadingMore")}</p>
                   ) : null
                   ) : (
                     <HomeView

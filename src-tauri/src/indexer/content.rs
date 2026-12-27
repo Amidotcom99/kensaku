@@ -487,11 +487,14 @@ pub struct ContentGroup<'a> {
 pub struct ContentFilters {
     pub ext: Option<String>,
     pub size: Option<crate::query::ast::RangeOp>,
+    /// ASCII substrings the path must contain, ignoring case. `/` also matches
+    /// `\` on Windows.
+    pub path_contains: Vec<String>,
 }
 
 impl ContentFilters {
     pub fn is_empty(&self) -> bool {
-        self.ext.is_none() && self.size.is_none()
+        self.ext.is_none() && self.size.is_none() && self.path_contains.is_empty()
     }
 }
 
@@ -1310,6 +1313,17 @@ impl ContentIndex {
                 Occur::Must,
                 Box::new(RangeQuery::new(lower, upper)) as Box<dyn Query>,
             ));
+        }
+        for part in &filters.path_contains {
+            let mut escaped = regex::escape(part);
+            if cfg!(windows) {
+                escaped = escaped.replace('/', r"[/\\]");
+            }
+            if let Ok(query) =
+                RegexQuery::from_pattern(&format!("(?is).*{escaped}.*"), self.path_field)
+            {
+                clauses.push((Occur::Must, Box::new(query) as Box<dyn Query>));
+            }
         }
         clauses
     }
@@ -2817,7 +2831,7 @@ mod tests {
 
         let pdf = ContentFilters {
             ext: Some("pdf".to_string()),
-            size: None,
+            ..Default::default()
         };
         assert_eq!(
             index
@@ -2830,6 +2844,7 @@ mod tests {
         let small_pdf = ContentFilters {
             ext: Some("PDF".to_string()),
             size: Some(RangeOp::Lt(100)),
+            ..Default::default()
         };
         let hits = index.search_groups_filtered(
             &[(FieldKind::Content, "needle")],
@@ -2847,7 +2862,7 @@ mod tests {
             None,
             &ContentFilters {
                 ext: Some("pdf".to_string()),
-                size: None,
+                ..Default::default()
             },
         );
         assert_eq!(folded.len(), 2, "folded tier must honor pushdown too");

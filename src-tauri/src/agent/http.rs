@@ -1028,11 +1028,23 @@ mod tests {
         let implicit = format!("{}{} needle", private.display(), std::path::MAIN_SEPARATOR);
         let response = handle_rest_search(&rest_search_request(&implicit), &state);
         let payload: Value = serde_json::from_slice(&response.body).unwrap();
-        let error = payload["error"].as_str().unwrap();
-        assert!(
-            error.contains("outside the configured agent scope"),
-            "implicit directory scope must be rejected, got: {error}"
-        );
+        if cfg!(windows) {
+            // `C:\...` lexes as an unknown `C:` key, which the parser treats as
+            // plain text rather than a scope, so it cannot widen anything.
+            let private = private.to_string_lossy();
+            let results = payload["results"].as_array().unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| !result["path"].as_str().unwrap().starts_with(&*private))
+            );
+        } else {
+            let error = payload["error"].as_str().unwrap();
+            assert!(
+                error.contains("outside the configured agent scope"),
+                "implicit directory scope must be rejected, got: {error}"
+            );
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);

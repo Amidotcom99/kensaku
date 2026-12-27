@@ -653,7 +653,26 @@ impl AgentPolicy {
     /// they cannot trust the caller to have gone through the MCP tool layer.
     pub fn scope_query(&self, raw_query: &str) -> Result<String, String> {
         self.validate_query_scope(raw_query)?;
-        let scope_paths = self.query_scopes(None)?;
+        // Include scopes are ORed together, so adding the roots next to a
+        // narrower `in:` would widen it. Validation proved it is inside them.
+        // A folder that does not exist may resolve elsewhere by name, so the
+        // roots stay in that case.
+        let has_scope = crate::query::lexer::tokenize(raw_query)
+            .iter()
+            .any(|token| match token {
+                crate::query::lexer::Token::KeyValue {
+                    negated: false,
+                    key,
+                    value,
+                    ..
+                } => key.eq_ignore_ascii_case("in") && resolved_scope_path(value.trim()).is_dir(),
+                _ => false,
+            });
+        let scope_paths = if has_scope {
+            Vec::new()
+        } else {
+            self.query_scopes(None)?
+        };
         Ok(compose_query_scoped(
             raw_query,
             &scope_paths,
@@ -1344,6 +1363,14 @@ mod scope_tests {
             scoped.contains(&format!("in:\"{root_string}\"")),
             "roots must be composed into the query, got: {scoped}"
         );
+
+        // A narrower scope is kept as is; adding the root would widen it.
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let narrow = format!("needle in:\"{}\"", sub.display());
+        assert_eq!(policy.scope_query(&narrow).unwrap(), narrow);
+        let ghost = format!("needle in:\"{}\"", root.join("ghost").display());
+        assert_ne!(policy.scope_query(&ghost).unwrap(), ghost);
 
         // Without roots, the query is passed through trimmed and unchanged.
         assert_eq!(

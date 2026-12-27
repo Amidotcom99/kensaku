@@ -63,6 +63,8 @@ versioning: [SemVer](https://semver.org/).
   and visual tiers, and use a strict metadata name/path matcher so names-only
   files, directories and `path:` terms still match exactly without admitting
   fuzzy gap matches.
+- **`path:` terms always match part of a path,** even when quoted or hyphenated,
+  and no longer hide spelling variants or crowd out matches inside the folder.
 - **Agent scope is enforced on every transport, not just the MCP tools.** The
   agent-facing daemon search RPC and loopback HTTP `GET /search` now reject
   caller-supplied query scopes outside `agent_scoped_roots` (including implicit

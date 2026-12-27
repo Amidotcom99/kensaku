@@ -906,7 +906,14 @@ impl SearchDispatcher {
             .collect();
         // Positive ext/size clauses can safely narrow the Tantivy query; the
         // normal metadata filter still runs afterwards.
-        let pushdown_filters = content_pushdown(&parsed.filters);
+        let mut pushdown_filters = content_pushdown(&parsed.filters);
+        // Without this, matches outside the path could fill the result window
+        // before the ones inside it are reached.
+        pushdown_filters.path_contains = path_constraints
+            .iter()
+            .filter(|part| part.is_ascii())
+            .cloned()
+            .collect();
 
         // 2. Resolve scopes and filter candidates
         let candidate_indices: Vec<usize> = if !parsed.scopes.is_empty() {
@@ -1119,6 +1126,19 @@ impl SearchDispatcher {
             .terms
             .iter()
             .any(|term| !term.is_regex && (term.phrase || is_hyphenated_identifier(&term.text)));
+        // `path:` terms are checked on every candidate already, so a hyphen in
+        // one must not switch off the looser tiers for the other terms.
+        let needs_adjacency = |fields: &[TermField]| {
+            parsed.terms.iter().any(|term| {
+                !term.is_regex
+                    && fields.contains(&term.field)
+                    && (term.phrase || is_hyphenated_identifier(&term.text))
+            })
+        };
+        let skip_vector_tiers =
+            needs_adjacency(&[TermField::Any, TermField::Name, TermField::Content]);
+        // Exact `name:` terms stay required groups in the folded tier.
+        let skip_folded_tier = needs_adjacency(&[TermField::Any, TermField::Content]);
         // Admit metadata-only entries only when every query term can be
         // checked against metadata. Content terms need the content index, and
         // proximity/regex operators need their own matchers, so their entries
@@ -1147,7 +1167,7 @@ impl SearchDispatcher {
             && unit_store.is_some()
             && !search_text.is_empty()
             && !has_near
-            && !has_phrase_terms
+            && !skip_vector_tiers
             && ModelRegistry::global().is_enabled();
         // No encoder means the visual tier never runs; building the id map for it
         // would cost O(corpus) on every text query for nothing.
@@ -1155,7 +1175,7 @@ impl SearchDispatcher {
             && visual_store.is_some()
             && !search_text.is_empty()
             && !has_near
-            && !has_phrase_terms;
+            && !skip_vector_tiers;
         let (node_to_idx, allowed_node_ids): (HashMap<u64, usize>, Option<HashSet<u64>>) =
             if wants_semantic || wants_visual {
                 let mut map = HashMap::new();
@@ -1309,7 +1329,7 @@ impl SearchDispatcher {
             && model.is_enabled()
             && !search_text.is_empty()
             && !has_near
-            && !has_phrase_terms
+            && !skip_vector_tiers
             && semantic_query_usable
             && let Some(store) = unit_store
             && !store.is_empty()
@@ -1353,7 +1373,7 @@ impl SearchDispatcher {
         let mut visual_ranks: HashMap<PathBuf, (usize, f32)> = HashMap::new();
         if !search_text.is_empty()
             && !has_near
-            && !has_phrase_terms
+            && !skip_vector_tiers
             && let Some(v_store) = visual_store
             && !v_store.is_empty()
             && let Some(encoder) = crate::embed::visual::active_encoder()
@@ -1602,7 +1622,7 @@ impl SearchDispatcher {
             if folded_limit > 0
                 && !folded_text.is_empty()
                 && !has_near
-                && !has_phrase_terms
+                && !skip_folded_tier
                 && let Some(c_index) = content_index
             {
                 let w_folded = w_bm25 * 0.95;
@@ -1617,7 +1637,6 @@ impl SearchDispatcher {
                     folded_limit.saturating_mul(4).max(4)
                 };
                 let mut accepted = 0usize;
-                let mut new_rows = 0usize;
                 for (rank, cm) in c_index
                     .search_folded_filtered_excluding(
                         &folded_text,
@@ -1630,9 +1649,9 @@ impl SearchDispatcher {
                     .into_iter()
                     .enumerate()
                 {
-                    if (filling_shortfall && new_rows >= folded_limit)
-                        || (!filling_shortfall && accepted >= folded_limit)
-                    {
+                    // A shortfall takes every fetched row: version grouping
+                    // later collapses some, and the page is cut to size after.
+                    if !filling_shortfall && accepted >= folded_limit {
                         break;
                     }
                     let Some(orig_idx) = resolve_index(&cm.path) else {
@@ -1651,7 +1670,6 @@ impl SearchDispatcher {
                         cand.in_folded = true;
                         cand.rrf_score += rrf;
                     } else {
-                        new_rows += 1;
                         candidates.insert(
                             cm.path,
                             MatchCandidate {
@@ -2016,7 +2034,9 @@ fn build_strict_metadata_terms(terms: &[Term]) -> Vec<StrictMetadataTerm> {
             if tokens.is_empty() {
                 return None;
             }
-            let matcher = if term.phrase || is_hyphenated_identifier(&term.text) {
+            // `path:` is always a substring test, quoted or not.
+            let strict = term.phrase || is_hyphenated_identifier(&term.text);
+            let matcher = if strict && term.field != TermField::Path {
                 MetadataMatcher::Sequence(tokens)
             } else {
                 MetadataMatcher::Partial(path_key(&term.text))
@@ -3194,6 +3214,46 @@ mod tests {
             .collect();
         assert!(!folded.contains(&outside), "{folded:?}");
         assert!(response.results.iter().any(|result| result.path == inside));
+    }
+
+    #[test]
+    fn path_and_name_constraints_keep_partial_paths_and_spelling_matches() {
+        let temp = temp_index("constraint-tiers");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let report = "/tmp/kensaku/client/2026/report.pdf";
+        db.upsert(&entry(1, report, "report.pdf")).unwrap();
+        let inside = "/tmp/kensaku/my-project/records.txt";
+        let mut docs = vec![(2, inside.to_string(), "records.txt".to_string())];
+        for i in 0..40 {
+            let name = format!("o{i:02}.txt");
+            docs.push((10 + i, format!("/tmp/kensaku/other/{name}"), name));
+        }
+        for (id, path, name) in &docs {
+            // Shorter documents outside the folder rank first.
+            let text = if path == inside {
+                format!("Enrolment {}", "filler words here ".repeat(40))
+            } else {
+                "Enrolment".to_string()
+            };
+            index
+                .add_or_update(Path::new(path), name, &text, 0, 0, Some("txt"))
+                .unwrap();
+            db.upsert(&entry(*id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+        let search = |query: &str| -> Vec<String> {
+            SearchDispatcher::search_response_fast(query, &metadata, &temp.index, None, false, 1, 0)
+                .results
+                .into_iter()
+                .map(|result| result.path)
+                .collect()
+        };
+
+        assert_eq!(search("path:\"client/202\""), vec![report]);
+        assert_eq!(search("path:My-Project content:enrollment"), vec![inside]);
+        assert_eq!(search("name:\"records\" content:enrollment"), vec![inside]);
     }
 
     #[test]

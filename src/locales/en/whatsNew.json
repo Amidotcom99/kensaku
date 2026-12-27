@@ -2,9 +2,9 @@
   "1_0_21": [
     "Searching while Kensaku is indexing no longer freezes the app.",
     "Search by meaning works right after the first scan, without a restart.",
-    "Quoted phrases and part numbers such as 301-785-402-0 now match exactly.",
+    "Quoted phrases and part numbers such as 301-785-402-0 now match only when all their parts appear together, in order.",
     "One unreadable folder no longer stops live updates for the folders after it.",
-    "AI agents can no longer read passwords or keys through links, and folder limits now apply to every way they connect.",
+    "AI agents can no longer open known credential files, such as .pem and .key, through links. Folder limits now apply to every way they connect.",
     "Usage data collection built into Microsoft's ONNX Runtime, which Kensaku uses for text recognition, is now turned off. Earlier versions left it on."
   ],
   "1_0_20": [

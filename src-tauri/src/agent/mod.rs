@@ -132,6 +132,7 @@ impl HeadlessIndex {
         response
             .results
             .retain(|result| policy.path_allowed(&result.path));
+        policy.redact_snippets(&mut response.results);
         Ok(response)
     }
 
@@ -192,13 +193,6 @@ impl HeadlessIndex {
             offset,
             with_snippets,
         ))
-    }
-
-    /// Computes snippets for `paths` in parallel on the extraction-free fast
-    /// path (plain text is read directly, documents only hit the extraction
-    /// cache). The result is aligned with `paths`.
-    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
-        snippets_for_paths(paths, query)
     }
 
     /// Looks up visually similar images in the local visual store.
@@ -352,15 +346,6 @@ impl HeadlessIndex {
             "last_reconcile": last_reconcile,
         }))
     }
-}
-
-/// Computes extraction-free snippets for a page of results.
-pub fn snippets_for_paths(paths: &[String], query: &str) -> Vec<Option<String>> {
-    use rayon::prelude::*;
-    paths
-        .par_iter()
-        .map(|path| crate::indexer::content::snippet_for_path(Path::new(path), query))
-        .collect()
 }
 
 /// Backend selected for one MCP session.
@@ -528,10 +513,6 @@ impl AgentSession<'_> {
         }
     }
 
-    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
-        snippets_for_paths(paths, query)
-    }
-
     /// Looks up visually similar images.
     pub fn find_similar_images(
         &self,
@@ -633,6 +614,32 @@ impl AgentPolicy {
 
     pub fn read_allowed(&self, path: &str) -> bool {
         agent_read_allowed(&self.roots, &self.excluded_extensions, path)
+    }
+
+    /// Drops snippets of files the agent may find but not read, such as an
+    /// indexed symlink to a private key.
+    pub fn redact_snippets(&self, results: &mut [crate::search::SearchResult]) {
+        for result in results {
+            if result.snippet.is_some() && !self.read_allowed(&result.path) {
+                result.snippet = None;
+            }
+        }
+    }
+
+    /// Computes snippets for `paths` in parallel on the extraction-free fast
+    /// path (plain text is read directly, documents only hit the extraction
+    /// cache). The result is aligned with `paths`; files the agent may not
+    /// read get `None`.
+    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
+        use rayon::prelude::*;
+        paths
+            .par_iter()
+            .map(|path| {
+                self.read_allowed(path)
+                    .then(|| crate::indexer::content::snippet_for_path(Path::new(path), query))
+                    .flatten()
+            })
+            .collect()
     }
 
     /// Scope paths to compose into a query for an optional requested path.
@@ -830,10 +837,18 @@ const ALWAYS_DENIED_COMPONENTS: &[&str] = &[
 /// ([`AgentSession::contains_path`]); this function only answers whether the
 /// name and scope permit a read.
 pub fn agent_read_allowed(roots: &[String], excluded_extensions: &[String], path: &str) -> bool {
-    if !agent_path_allowed(roots, path) {
-        return false;
-    }
+    // The name rules apply to the symlink target as well as the requested
+    // spelling: `notes.txt -> ~/.ssh/id_ed25519` is still a private key.
+    agent_path_allowed(roots, path)
+        && read_name_allowed(excluded_extensions, path)
+        && read_name_allowed(
+            excluded_extensions,
+            &resolved_scope_path(path).to_string_lossy(),
+        )
+}
 
+/// Credential and excluded-extension rules for one spelling of a path.
+fn read_name_allowed(excluded_extensions: &[String], path: &str) -> bool {
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower_name = file_name.to_ascii_lowercase();
     if lower_name == ".env"
@@ -1168,6 +1183,41 @@ mod scope_tests {
         let escaped = root.join("escape/inside.txt");
         assert!(!agent_path_allowed(&roots, &escaped.to_string_lossy()));
         assert!(agent_scope_paths(&roots, Some(&escaped.to_string_lossy())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_reads_refuse_symlinks_to_credentials() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("credential-symlink");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/deploy"), "PRIVATE").unwrap();
+        std::fs::write(root.join("server.pem"), "PRIVATE").unwrap();
+        std::fs::write(root.join("plain.txt"), "hello").unwrap();
+        symlink(root.join(".ssh/deploy"), root.join("notes.txt")).unwrap();
+        symlink(root.join("notes.txt"), root.join("chained.txt")).unwrap();
+        symlink(root.join("server.pem"), root.join("cert.txt")).unwrap();
+        symlink(root.join("plain.txt"), root.join("link.txt")).unwrap();
+
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        for roots in [Vec::new(), vec![root.to_string_lossy().into_owned()]] {
+            for name in ["notes.txt", "chained.txt", "cert.txt"] {
+                assert!(!agent_read_allowed(&roots, &[], &path(name)), "{name}");
+            }
+            assert!(agent_read_allowed(&roots, &[], &path("link.txt")));
+        }
+        assert!(!agent_read_allowed(
+            &[],
+            &["txt".to_string()],
+            &path("link.txt")
+        ));
+
+        let snippets =
+            AgentPolicy::default().snippets(&[path("notes.txt"), path("link.txt")], "hello");
+        assert!(snippets[0].is_none());
+        assert!(snippets[1].is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

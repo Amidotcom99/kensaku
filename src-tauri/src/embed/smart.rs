@@ -86,7 +86,7 @@ impl SmartEmbedder {
         let session = {
             let mut env = ENVIRONMENT.lock();
             if env.is_none() {
-                *env = Some(ort::init().build().ok()?);
+                *env = Some(ort::init().with_telemetry(false).build().ok()?);
             }
             let builder = ort::session::Session::builder(env.as_ref().unwrap()).ok()?;
             // Bound intra-op threads to 1 to stay within background budget

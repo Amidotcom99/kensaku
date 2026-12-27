@@ -7,7 +7,9 @@ Kensaku is local-first. Everything below describes the shipped behavior.
 - The index (metadata, full-text, embeddings) lives in your OS config directory.
 - No account, no sign-in, no cloud search.
 - No telemetry and no analytics: search queries, file names, and usage data are
-  never sent anywhere.
+  never sent anywhere. ONNX Runtime, the bundled OCR and embedding library, has
+  its own telemetry; Kensaku disables it at startup. Versions up to 1.0.20 did
+  not.
 - Kensaku checks GitHub's public releases API for a newer version about once
   every 12 hours (`auto_update`, on by default). The request contains no search,
   file, or usage data; blocking `api.github.com` in your firewall disables the

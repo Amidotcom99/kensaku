@@ -237,6 +237,17 @@ fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
 #[derive(Clone, Copy)]
 pub struct DaemonClient;
 
+/// Calls a full-index RPC, falling back to its older name.
+///
+/// A daemon from 1.0.20 or earlier can still be running after an upgrade. It
+/// lacks the `_full` methods, and its plain ones are not agent-scoped.
+fn request_full(method: &str, legacy: &str, params: Value) -> Result<Value, String> {
+    match request(method, params.clone()) {
+        Err(error) if error == format!("unknown method {method}") => request(legacy, params),
+        result => result,
+    }
+}
+
 impl DaemonClient {
     #[cfg(unix)]
     pub fn ensure() -> bool {
@@ -293,8 +304,9 @@ impl DaemonClient {
         offset: usize,
         snippets: bool,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
             "search_full",
+            "search",
             serde_json::json!({
                 "query": query,
                 "limit": limit,
@@ -313,8 +325,9 @@ impl DaemonClient {
         limit: usize,
         start_after: &str,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
             "search_full",
+            "search",
             serde_json::json!({
                 "query": query,
                 "limit": limit,
@@ -332,8 +345,9 @@ impl DaemonClient {
         paths: Vec<String>,
         query: &str,
     ) -> Result<Vec<crate::commands::SnippetDto>, String> {
-        let value = request(
+        let value = request_full(
             "get_snippets_full",
+            "get_snippets",
             serde_json::json!({
                 "paths": paths,
                 "query": query,

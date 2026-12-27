@@ -304,7 +304,7 @@ pub fn tool_find_symbol(session: &AgentSession<'_>, args: &Value) -> Result<Valu
     let mut files_parsed = 0usize;
     let needle = query.to_lowercase();
     for candidate in candidate_paths.iter().take(MAX_CANDIDATE_FILES) {
-        if !policy.path_allowed(candidate) {
+        if !policy.read_allowed(candidate) {
             continue;
         }
         let candidate_path = std::path::Path::new(candidate);

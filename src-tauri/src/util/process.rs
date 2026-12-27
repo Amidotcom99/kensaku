@@ -15,3 +15,14 @@ pub fn hide_console(cmd: &mut Command) {
         let _ = cmd;
     }
 }
+
+/// Turns off the usage telemetry in Microsoft's official ONNX Runtime builds.
+///
+/// The runtime can create a persistent device ID and send an initialization
+/// event before its telemetry API is callable, so the opt-out has to be in the
+/// environment before the library loads. Call this first in `main`, while the
+/// process is still single-threaded.
+pub fn disable_onnx_telemetry() {
+    // SAFETY: callers run this before any other thread exists.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
+}

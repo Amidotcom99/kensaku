@@ -100,6 +100,7 @@ fn install_signal_handlers() {}
 fn main() {
     // The daemon owns the index and the crawl on Linux; the GUI's allocator
     // settings do not cross a process boundary.
+    kensaku_lib::util::process::disable_onnx_telemetry();
     kensaku_lib::util::memory::configure_allocator();
     install_signal_handlers();
     let config_dir = KensakuConfig::config_dir();
@@ -427,6 +428,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                         response
                             .results
                             .retain(|result| policy.path_allowed(&result.path));
+                        policy.redact_snippets(&mut response.results);
                     }
                     serde_json::to_value(response).map_err(|e| e.to_string())
                 })

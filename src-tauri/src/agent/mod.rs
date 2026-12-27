@@ -780,7 +780,21 @@ fn lexical_scope_path(path: &str) -> PathBuf {
 /// lexical normalization (enough to stop `..` escapes).
 fn resolved_scope_path(path: &str) -> PathBuf {
     let expanded = expand_tilde(path);
-    std::fs::canonicalize(&expanded).unwrap_or_else(|_| lexical_scope_path(&expanded))
+    if let Ok(path) = std::fs::canonicalize(&expanded) {
+        return path;
+    }
+    // Resolve the closest existing parent, so a missing path is compared in the
+    // same form as an existing root (Windows adds a `\\?\` prefix and expands
+    // short names) and a symlinked parent cannot hide where it leads.
+    let lexical = lexical_scope_path(&expanded);
+    lexical
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| {
+            let resolved = std::fs::canonicalize(parent).ok()?;
+            Some(resolved.join(lexical.strip_prefix(parent).ok()?))
+        })
+        .unwrap_or(lexical)
 }
 
 fn scope_contains(root: &str, path: &str) -> bool {
@@ -1343,6 +1357,25 @@ mod scope_tests {
                 .validate_query_scope(&format!("{inside_dir} x"))
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_path_behind_a_symlink_stays_out_of_scope() {
+        let root = temp_root("missing-symlink-root");
+        let outside = temp_root("missing-symlink-outside");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let roots = vec![root.to_string_lossy().into_owned()];
+
+        assert!(agent_path_allowed(
+            &roots,
+            &root.join("ghost").to_string_lossy()
+        ));
+        assert!(!agent_path_allowed(
+            &roots,
+            &link.join("ghost").to_string_lossy()
+        ));
     }
 
     #[test]

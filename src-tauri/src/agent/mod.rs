@@ -618,7 +618,11 @@ impl AgentPolicy {
     /// A folder name that is not indexed where the caller says can resolve to
     /// another folder with the same name, so dropping results is not enough:
     /// totals, facets and hints would still describe files outside the roots.
-    pub fn restrict_response(&self, response: &mut SearchResponse, offset: usize) {
+    ///
+    /// Returns how many results were hidden, which paging needs to tell a short
+    /// page from the last one.
+    pub fn restrict_response(&self, response: &mut SearchResponse, offset: usize) -> usize {
+        let mut hidden = 0;
         if !self.roots.is_empty() {
             let complete =
                 response.mode == "exhaustive" && response.results.len() == response.total;
@@ -627,7 +631,7 @@ impl AgentPolicy {
                 .results
                 .retain(|result| self.path_allowed(&result.path));
             // Links inside a root that lead outside it.
-            let hidden = before - response.results.len();
+            hidden = before - response.results.len();
 
             let mut scopes = response
                 .active_filters
@@ -657,6 +661,7 @@ impl AgentPolicy {
                 .retain(|hint| !hint.starts_with("did you mean"));
         }
         self.redact_snippets(&mut response.results);
+        hidden
     }
 
     /// Drops snippets of files the agent may find but not read, such as an

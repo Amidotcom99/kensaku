@@ -1360,7 +1360,7 @@ mod scope_tests {
         let scoped = policy.scope_query("needle").unwrap();
         assert!(scoped.contains("needle"), "got: {scoped}");
         assert!(
-            scoped.contains(&format!("in:\"{root_string}\"")),
+            scoped.contains(&format!("in:\"{}\"", escape_query_value(&root_string))),
             "roots must be composed into the query, got: {scoped}"
         );
 

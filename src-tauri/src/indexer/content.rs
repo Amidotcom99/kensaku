@@ -1528,11 +1528,15 @@ pub fn is_plain_text_extension(ext_opt: Option<&str>) -> bool {
         "swift",
         "r",
         "lua",
+        "scala",
+        "dart",
         "vim",
         "sh",
         "bash",
         "zsh",
         "fish",
+        "ps1",
+        "bat",
         "sql",
         // Web
         "html",
@@ -1685,6 +1689,8 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "swift",
         "r",
         "lua",
+        "scala",
+        "dart",
         "vim",
         "vue",
         "svelte",
@@ -1695,6 +1701,9 @@ pub fn is_indexable_extension(ext_opt: Option<&str>) -> bool {
         "tex",
         "graphql",
         "proto",
+        // Scripts
+        "ps1",
+        "bat",
         // Documents & Office (PR 5)
         "pdf",
         "doc",
@@ -2526,6 +2535,46 @@ mod tests {
             );
         }
         assert!(!is_plain_text_extension(None));
+    }
+
+    #[test]
+    fn script_extensions_are_indexed_and_read_as_plain_text() {
+        for extension in ["ps1", "bat", "scala", "dart", "PS1", "Bat"] {
+            assert!(
+                is_plain_text_extension(Some(extension)),
+                "{extension} must be read as plain text"
+            );
+            assert!(
+                is_indexable_extension(Some(extension)),
+                "{extension} must be indexed"
+            );
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for extension in ["ps1", "bat", "scala", "dart"] {
+            let path = std::env::temp_dir().join(format!(
+                "kensaku-script-snippet-{}-{nanos}.{extension}",
+                std::process::id()
+            ));
+            let line = format!("Write-Output \"unique-{extension}-needle\"");
+            fs::write(&path, format!("{line}\n")).unwrap();
+            let snippet = snippet_for_path(&path, "unique");
+            let format = crate::indexer::extract::sniff_format(&path);
+            let _ = fs::remove_file(&path);
+            assert_eq!(
+                format,
+                crate::indexer::extract::DocumentFormat::PlainText,
+                "{extension} format"
+            );
+            assert_eq!(
+                snippet.as_deref(),
+                Some(line.as_str()),
+                "{extension} snippet"
+            );
+        }
     }
 
     #[test]

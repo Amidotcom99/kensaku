@@ -330,6 +330,17 @@ fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
 #[derive(Clone, Copy)]
 pub struct DaemonClient;
 
+/// Calls a full-index RPC, falling back to its older name.
+///
+/// A daemon from 1.0.20 or earlier can still be running after an upgrade. It
+/// lacks the `_full` methods, and its plain ones are not agent-scoped.
+fn request_full(method: &str, legacy: &str, params: Value) -> Result<Value, String> {
+    match request(method, params.clone()) {
+        Err(error) if error == format!("unknown method {method}") => request(legacy, params),
+        result => result,
+    }
+}
+
 impl DaemonClient {
     #[cfg(unix)]
     pub fn ensure() -> bool {
@@ -386,7 +397,8 @@ impl DaemonClient {
         offset: usize,
         snippets: bool,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
+            "search_full",
             "search",
             serde_json::json!({
                 "query": query,
@@ -398,14 +410,16 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
-    /// Keyset-paginated exhaustive search past the 10k cap (agent surfaces).
+    /// Keyset-paginated exhaustive search past the 10k cap for trusted GUI
+    /// callers.
     pub fn search_page_after(
         &self,
         query: String,
         limit: usize,
         start_after: &str,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
+            "search_full",
             "search",
             serde_json::json!({
                 "query": query,
@@ -424,7 +438,8 @@ impl DaemonClient {
         paths: Vec<String>,
         query: &str,
     ) -> Result<Vec<crate::commands::SnippetDto>, String> {
-        let value = request(
+        let value = request_full(
+            "get_snippets_full",
             "get_snippets",
             serde_json::json!({
                 "paths": paths,
@@ -432,6 +447,17 @@ impl DaemonClient {
             }),
         )?;
         serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// Whether `path` is part of the daemon's live index. Used by the GUI's
+    /// file opener so a read-only startup snapshot cannot reject files the
+    /// daemon indexed later.
+    pub fn contains_path(&self, path: &str) -> Result<bool, String> {
+        let value = request("contains_path", serde_json::json!({ "path": path }))?;
+        value
+            .get("indexed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "invalid contains_path response".to_string())
     }
 
     pub fn read_snippet(

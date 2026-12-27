@@ -301,6 +301,9 @@ fn maybe_apply_pending_reset() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // First, while the process is still single-threaded.
+    crate::util::process::disable_onnx_telemetry();
+
     // Before any worker thread can create an allocator arena: the arena cap
     // only applies to arenas created afterwards.
     crate::util::memory::configure_allocator();

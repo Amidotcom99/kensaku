@@ -117,9 +117,23 @@ impl HeadlessIndex {
         })
     }
 
-    /// Runs a query against the loaded index.
+    /// Runs a query against the loaded index for the CLI surface.
+    ///
+    /// The CLI is an agent-facing transport, so the configured agent scope
+    /// applies whether the query runs through the daemon or falls back to the
+    /// local read-only index.
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchResponse, String> {
-        self.search_page(query, limit, 0)
+        let policy = AgentPolicy {
+            roots: self.config.agent_scoped_roots.clone(),
+            excluded_extensions: self.config.excluded_extensions.clone(),
+        };
+        let query = policy.scope_query(query)?;
+        let mut response = self.search_page(&query, limit, 0)?;
+        response
+            .results
+            .retain(|result| policy.path_allowed(&result.path));
+        policy.redact_snippets(&mut response.results);
+        Ok(response)
     }
 
     /// Runs a query with a stable result offset (MCP pagination).
@@ -179,13 +193,6 @@ impl HeadlessIndex {
             offset,
             with_snippets,
         ))
-    }
-
-    /// Computes snippets for `paths` in parallel on the extraction-free fast
-    /// path (plain text is read directly, documents only hit the extraction
-    /// cache). The result is aligned with `paths`.
-    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
-        snippets_for_paths(paths, query)
     }
 
     /// Looks up visually similar images in the local visual store.
@@ -339,15 +346,6 @@ impl HeadlessIndex {
             "last_reconcile": last_reconcile,
         }))
     }
-}
-
-/// Computes extraction-free snippets for a page of results.
-pub fn snippets_for_paths(paths: &[String], query: &str) -> Vec<Option<String>> {
-    use rayon::prelude::*;
-    paths
-        .par_iter()
-        .map(|path| crate::indexer::content::snippet_for_path(Path::new(path), query))
-        .collect()
 }
 
 /// Backend selected for one MCP session.
@@ -515,10 +513,6 @@ impl AgentSession<'_> {
         }
     }
 
-    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
-        snippets_for_paths(paths, query)
-    }
-
     /// Looks up visually similar images.
     pub fn find_similar_images(
         &self,
@@ -567,32 +561,47 @@ pub struct AgentPolicy {
 }
 
 impl AgentPolicy {
-    /// Rejects caller-supplied `in:` scopes that could widen the agent scope.
+    /// Rejects caller-supplied query scopes that could widen the agent scope.
     ///
     /// The parser ORs every include scope together, so a caller query such as
     /// `in:"/etc"` plus the roots appended by [`compose_query_scoped`] searched
-    /// both `/etc` and the roots. When roots are configured, every caller
-    /// include must be inside one of them. Negated scopes are allowed because
-    /// they only narrow the result set.
+    /// both `/etc` and the roots. It also treats a leading directory-looking
+    /// word (`private/`, `~/`, `./`) as an implicit include scope. When roots
+    /// are configured, every caller include must be inside one of them.
+    /// Negated scopes are allowed because they only narrow the result set.
     pub fn validate_query_scope(&self, raw_query: &str) -> Result<(), String> {
         if self.roots.is_empty() {
             return Ok(());
         }
-        for token in crate::query::lexer::tokenize(raw_query) {
-            if let crate::query::lexer::Token::KeyValue {
-                negated: false,
-                key,
-                value,
-                ..
-            } = token
-                && key.eq_ignore_ascii_case("in")
-                && !self
-                    .roots
-                    .iter()
-                    .any(|root| scope_contains(root, value.trim()))
+        for (index, token) in crate::query::lexer::tokenize(raw_query)
+            .into_iter()
+            .enumerate()
+        {
+            let scope = match token {
+                crate::query::lexer::Token::KeyValue {
+                    negated: false,
+                    key,
+                    value,
+                    ..
+                } if key.eq_ignore_ascii_case("in") => Some(value),
+                crate::query::lexer::Token::Word(value)
+                    if index == 0 && crate::query::parser::is_directory_like(&value) =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            };
+            let Some(value) = scope else {
+                continue;
+            };
+            if !self
+                .roots
+                .iter()
+                .any(|root| scope_contains(root, value.trim()))
             {
                 return Err(format!(
-                    "query scope 'in:{value}' is outside the configured agent scope; use the 'path' parameter instead"
+                    "query scope '{}' is outside the configured agent scope; use the 'path' parameter instead",
+                    value.trim()
                 ));
             }
         }
@@ -605,6 +614,32 @@ impl AgentPolicy {
 
     pub fn read_allowed(&self, path: &str) -> bool {
         agent_read_allowed(&self.roots, &self.excluded_extensions, path)
+    }
+
+    /// Drops snippets of files the agent may find but not read, such as an
+    /// indexed symlink to a private key.
+    pub fn redact_snippets(&self, results: &mut [crate::search::SearchResult]) {
+        for result in results {
+            if result.snippet.is_some() && !self.read_allowed(&result.path) {
+                result.snippet = None;
+            }
+        }
+    }
+
+    /// Computes snippets for `paths` in parallel on the extraction-free fast
+    /// path (plain text is read directly, documents only hit the extraction
+    /// cache). The result is aligned with `paths`; files the agent may not
+    /// read get `None`.
+    pub fn snippets(&self, paths: &[String], query: &str) -> Vec<Option<String>> {
+        use rayon::prelude::*;
+        paths
+            .par_iter()
+            .map(|path| {
+                self.read_allowed(path)
+                    .then(|| crate::indexer::content::snippet_for_path(Path::new(path), query))
+                    .flatten()
+            })
+            .collect()
     }
 
     /// Scope paths to compose into a query for an optional requested path.
@@ -802,10 +837,18 @@ const ALWAYS_DENIED_COMPONENTS: &[&str] = &[
 /// ([`AgentSession::contains_path`]); this function only answers whether the
 /// name and scope permit a read.
 pub fn agent_read_allowed(roots: &[String], excluded_extensions: &[String], path: &str) -> bool {
-    if !agent_path_allowed(roots, path) {
-        return false;
-    }
+    // The name rules apply to the symlink target as well as the requested
+    // spelling: `notes.txt -> ~/.ssh/id_ed25519` is still a private key.
+    agent_path_allowed(roots, path)
+        && read_name_allowed(excluded_extensions, path)
+        && read_name_allowed(
+            excluded_extensions,
+            &resolved_scope_path(path).to_string_lossy(),
+        )
+}
 
+/// Credential and excluded-extension rules for one spelling of a path.
+fn read_name_allowed(excluded_extensions: &[String], path: &str) -> bool {
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let lower_name = file_name.to_ascii_lowercase();
     if lower_name == ".env"
@@ -1142,6 +1185,41 @@ mod scope_tests {
         assert!(agent_scope_paths(&roots, Some(&escaped.to_string_lossy())).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn direct_reads_refuse_symlinks_to_credentials() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("credential-symlink");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/deploy"), "PRIVATE").unwrap();
+        std::fs::write(root.join("server.pem"), "PRIVATE").unwrap();
+        std::fs::write(root.join("plain.txt"), "hello").unwrap();
+        symlink(root.join(".ssh/deploy"), root.join("notes.txt")).unwrap();
+        symlink(root.join("notes.txt"), root.join("chained.txt")).unwrap();
+        symlink(root.join("server.pem"), root.join("cert.txt")).unwrap();
+        symlink(root.join("plain.txt"), root.join("link.txt")).unwrap();
+
+        let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+        for roots in [Vec::new(), vec![root.to_string_lossy().into_owned()]] {
+            for name in ["notes.txt", "chained.txt", "cert.txt"] {
+                assert!(!agent_read_allowed(&roots, &[], &path(name)), "{name}");
+            }
+            assert!(agent_read_allowed(&roots, &[], &path("link.txt")));
+        }
+        assert!(!agent_read_allowed(
+            &[],
+            &["txt".to_string()],
+            &path("link.txt")
+        ));
+
+        let snippets =
+            AgentPolicy::default().snippets(&[path("notes.txt"), path("link.txt")], "hello");
+        assert!(snippets[0].is_none());
+        assert!(snippets[1].is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn empty_roots_allow_anything() {
         assert!(agent_path_allowed(&[], "/etc/passwd"));
@@ -1235,6 +1313,17 @@ mod scope_tests {
 
         // Negated scopes only narrow, so they stay allowed.
         assert!(policy.validate_query_scope("x -in:\"/etc\"").is_ok());
+
+        // A leading directory-looking word is an implicit include scope in the
+        // parser, so it cannot escape the configured roots either.
+        assert!(policy.validate_query_scope("elsewhere/ x").is_err());
+        assert!(policy.scope_query("elsewhere/ x").is_err());
+        let inside_dir = format!("{inside}{}", std::path::MAIN_SEPARATOR);
+        assert!(
+            policy
+                .validate_query_scope(&format!("{inside_dir} x"))
+                .is_ok()
+        );
     }
 
     #[test]

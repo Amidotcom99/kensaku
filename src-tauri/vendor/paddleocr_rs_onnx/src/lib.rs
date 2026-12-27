@@ -194,11 +194,14 @@ impl std::fmt::Display for AccelerationDevice {
 // Kensaku patch: the environment is public so other `ort` users in the same
 // process (Kensaku's Indra OCR) share it instead of failing with "only one
 // environment is allowed per process".
+//
+// Kensaku patch: Microsoft's official runtime builds send usage telemetry
+// unless told not to.
 pub fn shared_environment() -> ort::Result<ort::environment::Environment> {
     static ENVIRONMENT: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
     let mut environment = ENVIRONMENT.lock();
     if environment.is_none() {
-        *environment = Some(ort::init().build()?);
+        *environment = Some(ort::init().with_telemetry(false).build()?);
     }
     Ok(environment.as_ref().unwrap().clone())
 }

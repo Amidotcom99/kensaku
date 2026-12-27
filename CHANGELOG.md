@@ -43,16 +43,35 @@ versioning: [SemVer](https://semver.org/).
   mixed-field hits do not consume slots they cannot satisfy, and a query for
   `enrollment` now finds a document containing `Enrolment` even when exact
   files fill the limit.
+- **Removing a directory no longer corrupts the indexed paths of its children**
+  (#272). When the last arena node was swapped into the removed slot, a child
+  pointing at the removed directory could resolve under the wrong path or past
+  the end of the arena. Direct children are now detached with their full paths
+  preserved before the removal, and the path builder guards stale parent
+  indices.
 - **Agent scope is enforced on every transport, not just the MCP tools.** The
-  daemon search RPC and loopback HTTP `GET /search` now reject caller-supplied
-  `in:` scopes outside `agent_scoped_roots`, compose the configured roots in,
-  and post-filter results. Daemon `get_snippets` applies the same scope,
-  credential denylist and index-membership checks as `read_snippet`.
+  agent-facing daemon search RPC and loopback HTTP `GET /search` now reject
+  caller-supplied query scopes outside `agent_scoped_roots` (including implicit
+  leading directory scopes), compose the configured roots in, and post-filter
+  results. Daemon `get_snippets` applies the same scope, credential denylist and
+  index-membership checks as `read_snippet`. The desktop app keeps full-index
+  access through its own daemon path, so agent scoping never hides the user's
+  own files from Kensaku.
 - **`open_file` only opens indexed files.** The desktop command refuses paths
   that are not part of the index instead of handing an arbitrary webview path to
-  the OS opener.
+  the OS opener, checking the daemon's live index when one owns the data.
 - **Local daemon and HTTP tokens come from the OS CSPRNG.** Legacy pid/timestamp
   tokens are rotated on load.
+- **Symlinks can no longer expose credential files to agents.** An indexed link
+  with a harmless name, such as `notes.txt` pointing at a private key, passed
+  the name-based credential check. The check now covers the link target too, for
+  direct reads, search snippets and symbol lookup.
+- **ONNX Runtime telemetry is disabled.** The bundled Microsoft build of ONNX
+  Runtime, used for OCR and smart embeddings, sends usage telemetry to Microsoft
+  by default and stores a device ID. Kensaku did not turn this off in earlier
+  releases, so the "no telemetry" promise did not hold for it.
+- **The local HTTP server caps request line and header length.** An
+  unauthenticated local process could previously make it buffer an endless line.
 - **Release and CI hardening.** The macOS ONNX Runtime extraction step verifies
   the 7-Zip archive checksum, the updater signing key is only exposed to the
   bundling/signing steps, and all GitHub Actions are pinned to commit SHAs.

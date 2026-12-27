@@ -776,8 +776,8 @@ fn lexical_scope_path(path: &str) -> PathBuf {
 }
 
 /// Resolves a path for scope comparison. Existing paths are canonicalized so
-/// symlinks and `..` resolve exactly as the OS would; non-existent paths use a
-/// lexical normalization (enough to stop `..` escapes).
+/// symlinks and `..` resolve exactly as the OS would; non-existent paths are
+/// normalized lexically and resolved through their closest existing parent.
 fn resolved_scope_path(path: &str) -> PathBuf {
     let expanded = expand_tilde(path);
     if let Ok(path) = std::fs::canonicalize(&expanded) {

@@ -671,7 +671,9 @@ fn run_search(
         .collect();
 
     let returned = results.len();
-    let consumed = offset.saturating_add(returned);
+    // Advance by the page size, not by what was returned: rows hidden by the
+    // policy still occupy the page, and counting them out would repeat it.
+    let consumed = offset.saturating_add(page_size);
     let has_more = consumed < response.total;
     let cursor_limit_reached = has_more && consumed >= MAX_OFFSET;
     let next_cursor = if cursor_limit_reached {
@@ -736,6 +738,11 @@ fn run_search_keyset(
         .search_page_after(&composed, page_size, start_after)
         .map_err(ToolFailure::Execution)?;
     policy.restrict_response(&mut response, 0);
+    // Exhaustive mode ignores the display limit, so cut the page here. An
+    // exactly full page stays open: the window itself is capped, so there can
+    // be matches after it.
+    let has_more = response.results.len() >= page_size;
+    response.results.truncate(page_size);
 
     let paths: Vec<String> = response.results.iter().map(|r| r.path.clone()).collect();
     let snippets = snippet_query
@@ -778,7 +785,6 @@ fn run_search_keyset(
         .collect();
 
     let returned = results.len();
-    let has_more = returned == page_size;
     let next_cursor = if has_more {
         response
             .results
@@ -1594,6 +1600,69 @@ mod tests {
             );
         }
         assert_eq!(second["cursor_limit_reached"], false);
+        assert_eq!(second["returned"], 2);
+        assert_eq!(second["has_more"], true);
+
+        let third = payload(&call(
+            &fixture,
+            "search",
+            json!({
+                "query": "needle",
+                "mode": "exhaustive",
+                "page_size": 2,
+                "cursor": second["next_cursor"]
+            }),
+        ));
+        assert_eq!(third["returned"], 1);
+        assert_eq!(third["has_more"], false);
+        assert!(third["next_cursor"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_results_do_not_end_ranked_paging_early() {
+        let mut fixture = fixture_with_files(
+            "hidden-paging",
+            &[
+                ("a.txt", "needle alpha"),
+                ("b.txt", "needle beta"),
+                ("c.txt", "needle gamma"),
+                ("d.txt", "needle delta"),
+            ],
+        );
+        let outside = fixture_with_files("hidden-paging-outside", &[("x.txt", "needle")]);
+        // Two of four rows are hidden, so a page of three always has one.
+        for name in ["a.txt", "b.txt"] {
+            fs::remove_file(fixture.dir.join(name)).unwrap();
+            std::os::unix::fs::symlink(outside.dir.join("x.txt"), fixture.dir.join(name)).unwrap();
+        }
+        fixture.index.as_mut().unwrap().config.agent_scoped_roots =
+            vec![fixture.dir.to_string_lossy().into_owned()];
+
+        let first = payload(&call(
+            &fixture,
+            "search",
+            json!({"query": "needle", "page_size": 3}),
+        ));
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["total"], 4);
+        let second = payload(&call(
+            &fixture,
+            "search",
+            json!({"query": "needle", "page_size": 3, "cursor": first["next_cursor"]}),
+        ));
+        assert_eq!(second["has_more"], false);
+
+        let mut names: Vec<String> = [&first, &second]
+            .iter()
+            .flat_map(|page| page["results"].as_array().unwrap())
+            .map(|result| {
+                let path = Path::new(result["path"].as_str().unwrap());
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["c.txt", "d.txt"]);
     }
 
     #[test]

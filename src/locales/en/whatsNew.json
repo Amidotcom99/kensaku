@@ -1,4 +1,12 @@
 {
+  "1_0_21": [
+    "Searching while Kensaku is indexing no longer freezes the app.",
+    "Search by meaning works right after the first scan, without a restart.",
+    "Quoted phrases and part numbers such as 301-785-402-0 now match exactly.",
+    "One unreadable folder no longer stops live updates for the folders after it.",
+    "AI agents can no longer read passwords or keys through links, and folder limits now apply to every way they connect.",
+    "Usage data collection built into Microsoft's ONNX Runtime, which Kensaku uses for text recognition, is now turned off. Earlier versions left it on."
+  ],
   "1_0_20": [
     "Automatic updates install themselves. Kensaku downloads signed releases in the background and applies them when the window is hidden or another app has focus, so a restart never interrupts what you are doing.",
     "The status bar now shows the whole update: the download percentage, the restart countdown, and a waiting-for-indexing state.",

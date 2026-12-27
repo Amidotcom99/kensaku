@@ -128,7 +128,7 @@ try {
     foreach ($line in Get-Content -LiteralPath $sumsPath) {
         $parts = $line.Trim() -split "\s+", 2
         if ($parts.Count -eq 2) {
-            $name = $parts[1].TrimStart("*")
+            $name = $parts[1].TrimStart("*") -replace "^\./", ""
             if ($name -eq $installerName) {
                 $expected = $parts[0].ToLowerInvariant()
                 break

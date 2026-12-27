@@ -66,9 +66,10 @@ organization ID first, then the token.
 
 If the signing policy requires approval, someone has to approve every request in
 SignPath while the build runs. One release makes six requests: the app, the
-installers and the CLI, each for x64 and ARM64. The installer requests only
-appear after the app requests are approved. The workflow waits up to 60 minutes
-for each one (`wait-for-completion-timeout-in-seconds`), then fails.
+installers and the CLI, each for x64 and ARM64. For each architecture, the
+installer request only appears after its app request is approved. The workflow
+waits up to 60 minutes for each one (`wait-for-completion-timeout-in-seconds`),
+then fails.
 
 ## Rollout order
 

@@ -99,6 +99,15 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/relea
 
 Both install per user, so no admin prompt. Want to read the script first? Download it, check it, then run it with `--dry-run`. Manual downloads, system-wide installs, and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md).
 
+**Package managers**
+
+| System | Command |
+|---|---|
+| Windows (winget) | `winget install yjid.Kensaku` |
+| Arch Linux (AUR) | `yay -S kensaku-search-bin` |
+
+Both are maintained by the community and can lag behind a new release. Debian, Ubuntu, and Fedora users can download a `.deb` or `.rpm` from [Releases](https://github.com/yjid/kensaku/releases/latest). There is no Flatpak or Homebrew package yet.
+
 **Scoop (Windows portable)**
 
 ```powershell
@@ -146,7 +155,7 @@ To connect an MCP client, add this to its config:
 }
 ```
 
-Agents get read-only access and can't change your files. Guide: [docs/AGENTS.md](docs/AGENTS.md).
+Agents get read-only access and can't change your files. To limit them to certain folders, set `agent_scoped_roots` in the config. Guide: [docs/AGENTS.md](docs/AGENTS.md).
 
 ## Speed
 
@@ -186,6 +195,8 @@ Kensaku is young and built by people who wanted a better launcher. Ways to help:
 - **Break it.** Bug reports with steps to reproduce are the most useful thing you can send.
 - **Add a format.** [docs/EXTRACTORS.md](docs/EXTRACTORS.md) shows how.
 - **Improve search.** Ranking, typo handling, and translations.
+
+**New here?** [Start with this guide](https://github.com/yjid/kensaku/issues/306), then pick a [good first issue](https://github.com/yjid/kensaku/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22).
 
 For developers, the quick loop is `bun install`, `make dev`, and `make test`. The full guide is in [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). Found a security issue? Report it privately through [SECURITY.md](SECURITY.md).
 

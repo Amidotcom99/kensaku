@@ -15,7 +15,8 @@ on Linux/macOS, or
 `powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/releases/latest/download/install.ps1 | iex"`
 on Windows. It verifies `SHA256SUMS` and installs per-user. From 1.0.19 onward,
 later releases update in-app; `.deb`/`.rpm` users update through the package
-manager, and MSI/portable users install the new package manually. See
+manager, and MSI/portable users install the new package manually. It is also on
+winget (`yjid.Kensaku`) and the AUR (`kensaku-search-bin`). See
 [INSTALL.md](INSTALL.md).
 
 **Why is the first launch slow?**
@@ -96,8 +97,9 @@ No. A GUI lock makes a second launch hand its request to the running app and
 exit; the first window is shown (or toggled) instead of a second copy starting.
 
 **Is the app signed?**
-Not yet. macOS needs right-click → Open (or `xattr -dr com.apple.quarantine`),
-Windows shows SmartScreen. See [`INSTALL.md`](INSTALL.md#the-builds-are-unsigned).
+Windows builds are signed, though SmartScreen can still warn about a brand-new
+release. macOS builds are not signed yet, so the first launch needs right-click →
+Open (or `xattr -dr com.apple.quarantine`). See [`INSTALL.md`](INSTALL.md#signing).
 
 **Does it update itself?**
 Yes. Background checks run about every 12 hours (`auto_update`, on by default).

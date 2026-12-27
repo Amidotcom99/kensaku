@@ -118,7 +118,7 @@ queues its files for extraction on the next scan.
 
 ## Linux: the AppImage does not start
 
-Install FUSE (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on 24.04), or rerun the
-one-line installer with `--system` to install the `.deb`/`.rpm` instead. On
-hardened distributions the AppImage may also need `--no-sandbox`. See
+Install FUSE (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on 24.04, `fuse2` on
+Arch). On Debian, Ubuntu or Fedora you can instead rerun the one-line installer
+with `--system` to install the `.deb`/`.rpm`. On hardened distributions the AppImage may also need `--no-sandbox`. See
 [INSTALL.md](INSTALL.md) for the installer options and per-distro notes.

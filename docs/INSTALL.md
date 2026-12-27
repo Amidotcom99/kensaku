@@ -106,6 +106,30 @@ The scripts require HTTPS; only the release manifest and `SHA256SUMS` URLs can
 be overridden with `--manifest`/`--sums` (or `-ManifestUrl`/`-SumsUrl`) for a
 mirror. `--dry-run` prints the resolved URL without downloading.
 
+## Package managers
+
+These packages are maintained by the community and can lag behind a new release.
+
+### Windows (winget)
+
+```powershell
+winget install yjid.Kensaku
+winget upgrade yjid.Kensaku
+```
+
+### Arch Linux (AUR)
+
+```bash
+yay -S kensaku-search-bin    # or: paru -S kensaku-search-bin
+```
+
+- Installs the app and `kensaku-cli`. Updates come through your AUR helper; the
+  in-app updater stays off.
+- `kensaku-bin` is an unrelated dictionary app.
+- The AppImage also runs on Arch. It needs `fuse2`.
+
+There is no Flatpak or Homebrew package yet.
+
 ## Manual bundles
 
 Download from [Releases](https://github.com/yjid/kensaku/releases).
@@ -168,8 +192,8 @@ Every release still ships `SHA256SUMS`; verify any platform with
   second copy.
 - **Scoop:** run `scoop update kensaku` after quitting Kensaku from the system
   tray. Scoop preserves the portable `data` directory across updates.
-- **winget, Homebrew, Flatpak, AUR:** not published yet. Use the one-line
-  installer or a manual bundle for now.
+- **winget:** `winget upgrade yjid.Kensaku`.
+- **AUR:** update `kensaku-search-bin` with your AUR helper.
 
 See [UPDATER.md](UPDATER.md) for the update flow and signing details.
 
@@ -194,6 +218,7 @@ and downloaded OCR/models. That cannot be undone.
 ```bash
 sudo apt remove kensaku      # Debian/Ubuntu
 sudo dnf remove kensaku      # Fedora
+sudo pacman -R kensaku-search-bin   # Arch (AUR)
 ```
 
 Remove `~/.config/kensaku` separately if you want a clean slate.

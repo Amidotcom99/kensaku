@@ -12,7 +12,7 @@ git checkout master && git pull
 # and src-tauri/Cargo.lock; bump cli/Cargo.toml when the CLI changes. The CLI
 # depends on the app crate, so refresh cli/Cargo.lock after every app version
 # bump too (the commands below do it).
-# update CHANGELOG.md
+# update CHANGELOG.md and add the version to src/locales/*/whatsNew.json
 
 # The CLI is a separate workspace with its own lockfile. A version bump in the
 # library it depends on leaves cli/Cargo.lock stale, and `cargo --locked` then

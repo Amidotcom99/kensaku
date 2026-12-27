@@ -185,7 +185,7 @@ response. Exit codes: `0` ok, `1` runtime failure, `2` usage, `3` no index
   search results and `read_snippet`/`find_symbol` paths to those roots;
   out-of-scope requests are rejected, not silently trimmed. Paths are resolved
   before comparison, so `..` and symlink escapes do not pass the check. Use full
-  folder paths in `in:`; short folder names are not supported here yet (#305).
+  folder paths in `agent_scoped_roots` and in `in:`; short folder names are not supported here yet (#305).
   A total can still count links that lead outside the roots; their paths and
   contents stay hidden.
 - **One-click connect** — Settings → Agents detects Claude Desktop/Code and

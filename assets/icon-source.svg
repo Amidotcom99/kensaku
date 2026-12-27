@@ -5,10 +5,10 @@
   <rect width="1024" height="1024" rx="225" fill="#2F7D6D"/>
 
   <!-- Lower leg: sheared terminal lands exactly on the stem baseline (y 802) -->
-  <line x1="376" y1="624" x2="733" y2="732" stroke="#FAFAF8" stroke-width="146"/>
+  <line x1="257" y1="588" x2="733" y2="732" stroke="#FAFAF8" stroke-width="146"/>
 
   <!-- Upper arm / magnifier handle: ends beneath the lens disc -->
-  <line x1="376" y1="572" x2="661" y2="377" stroke="#FAFAF8" stroke-width="146"/>
+  <line x1="300" y1="624" x2="661" y2="377" stroke="#FAFAF8" stroke-width="146"/>
 
   <!-- Stem -->
   <rect x="224" y="262" width="160" height="540" fill="#FAFAF8"/>

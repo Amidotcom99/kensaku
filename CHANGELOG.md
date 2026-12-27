@@ -14,6 +14,10 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **Searching while indexing no longer freezes the app** (#206). Extraction
+  workers paused for a running search on the same threads that search needed, so
+  each could wait for the other forever. Pausing indexing could block search the
+  same way. Extraction now has its own threads.
 - **A category chip no longer opens an empty list when it shows a count**
   (#263). Counts cover every match but rows load a page at a time, so a match
   past the first page was counted and never shown. Picking such a category now

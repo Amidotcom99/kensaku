@@ -226,7 +226,7 @@ pub async fn search(
     let indexer = std::sync::Arc::clone(&state.indexer);
     let offset = offset.unwrap_or(0);
     let resp = tauri::async_runtime::spawn_blocking(move || {
-        indexer.query_in_flight.store(true, Ordering::SeqCst);
+        let _in_flight = crate::indexer::QueryInFlight::begin(&indexer.query_in_flight);
 
         let metadata = indexer.metadata.read();
         let content_index = indexer.content_index.read();
@@ -258,7 +258,6 @@ pub async fn search(
             false,
         );
 
-        indexer.query_in_flight.store(false, Ordering::SeqCst);
         record_query_latency(started.elapsed().as_micros() as u64);
         resp
     })
@@ -334,7 +333,7 @@ pub async fn legacy_search(
     }
 
     let indexer = &state.indexer;
-    indexer.query_in_flight.store(true, Ordering::SeqCst);
+    let _in_flight = crate::indexer::QueryInFlight::begin(&indexer.query_in_flight);
 
     let metadata = indexer.metadata.read();
     let content_index = indexer.content_index.read();
@@ -352,7 +351,6 @@ pub async fn legacy_search(
         max_results,
     );
 
-    indexer.query_in_flight.store(false, Ordering::SeqCst);
     record_query_latency(started.elapsed().as_micros() as u64);
     Ok(results)
 }

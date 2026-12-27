@@ -153,102 +153,6 @@ pub fn authenticate(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_bad_token() {
-        let err = authenticate("good", Some("bad"), Some(PROTOCOL_VERSION)).unwrap_err();
-        assert_eq!(err.0, -32001);
-    }
-
-    #[test]
-    fn rejects_version_mismatch() {
-        let err = authenticate("good", Some("good"), Some(999)).unwrap_err();
-        assert_eq!(err.0, -32002);
-    }
-
-    #[test]
-    fn accepts_matching_handshake() {
-        assert!(authenticate("good", Some("good"), Some(PROTOCOL_VERSION)).is_ok());
-    }
-
-    #[test]
-    fn socket_candidates_prefer_runtime_and_fall_back_to_config_dir() {
-        let runtime = PathBuf::from("/run/user/1000");
-        let config = PathBuf::from("/home/u/.config/kensaku");
-        assert_eq!(
-            socket_candidates(Some(&runtime), &config),
-            vec![runtime.join("kensaku.sock"), config.join("kensaku.sock")]
-        );
-        assert_eq!(
-            socket_candidates(None, &config),
-            vec![config.join("kensaku.sock")]
-        );
-        // When both resolve to the same directory the path is tried once.
-        assert_eq!(
-            socket_candidates(Some(&config), &config),
-            vec![config.join("kensaku.sock")]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn macos_does_not_spawn_a_helper_daemon() {
-        assert!(!daemon_spawn_allowed_on("macos"));
-        assert!(daemon_spawn_allowed_on("linux"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn no_daemon_env_is_honoured_and_empty_means_unset() {
-        assert!(!no_daemon_requested(None));
-        assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
-        assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
-    }
-
-    #[test]
-    fn health_flags_require_live_and_index_counts() {
-        let parsed = parse_health_flags(&serde_json::json!({
-            "watcher_ok": true,
-            "crawling": false,
-            "state": {
-                "files": 12,
-                "dirs": 3,
-                "content_docs": 9,
-                "semantic_units": 40,
-            },
-        }))
-        .expect("valid health response");
-        assert!(parsed.watcher_ok);
-        assert!(!parsed.crawling);
-        let counts = parsed.counts.expect("index counts");
-        assert_eq!(counts.nodes, 15);
-        assert_eq!(counts.content_docs, 9);
-        assert_eq!(counts.units, 40);
-
-        // The daemon's error arm still reports live flags without `state`;
-        // keep those flags and treat counts as unknown instead of discarding
-        // the whole response.
-        let flags_only = parse_health_flags(&serde_json::json!({
-            "watcher_ok": true,
-            "crawling": true,
-        }))
-        .expect("flags without counts");
-        assert!(flags_only.watcher_ok);
-        assert!(flags_only.crawling);
-        assert!(flags_only.counts.is_none());
-
-        // A pre-PR daemon cannot report live crawl state; make that distinct
-        // from a malformed response so Health can say the state is unavailable.
-        let err = parse_health_flags(&serde_json::json!({"watcher_ok": true}))
-            .expect_err("missing crawling");
-        assert!(err.contains("live scan state"), "got: {err}");
-        assert!(parse_health_flags(&serde_json::json!({"crawling": false})).is_err());
-    }
-}
-
 /// Whether the GUI may spawn its own helper daemon for `os`.
 ///
 /// macOS keeps indexing in the app process: the GUI received the TCC folder
@@ -604,4 +508,100 @@ fn daemon_binary_path() -> Option<std::path::PathBuf> {
     candidates.push(std::path::PathBuf::from("src-tauri/target/release").join(name));
     candidates.push(std::path::PathBuf::from("cli/target/debug").join(name));
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_token() {
+        let err = authenticate("good", Some("bad"), Some(PROTOCOL_VERSION)).unwrap_err();
+        assert_eq!(err.0, -32001);
+    }
+
+    #[test]
+    fn rejects_version_mismatch() {
+        let err = authenticate("good", Some("good"), Some(999)).unwrap_err();
+        assert_eq!(err.0, -32002);
+    }
+
+    #[test]
+    fn accepts_matching_handshake() {
+        assert!(authenticate("good", Some("good"), Some(PROTOCOL_VERSION)).is_ok());
+    }
+
+    #[test]
+    fn socket_candidates_prefer_runtime_and_fall_back_to_config_dir() {
+        let runtime = PathBuf::from("/run/user/1000");
+        let config = PathBuf::from("/home/u/.config/kensaku");
+        assert_eq!(
+            socket_candidates(Some(&runtime), &config),
+            vec![runtime.join("kensaku.sock"), config.join("kensaku.sock")]
+        );
+        assert_eq!(
+            socket_candidates(None, &config),
+            vec![config.join("kensaku.sock")]
+        );
+        // When both resolve to the same directory the path is tried once.
+        assert_eq!(
+            socket_candidates(Some(&config), &config),
+            vec![config.join("kensaku.sock")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_does_not_spawn_a_helper_daemon() {
+        assert!(!daemon_spawn_allowed_on("macos"));
+        assert!(daemon_spawn_allowed_on("linux"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_daemon_env_is_honoured_and_empty_means_unset() {
+        assert!(!no_daemon_requested(None));
+        assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
+        assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    #[test]
+    fn health_flags_require_live_and_index_counts() {
+        let parsed = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": false,
+            "state": {
+                "files": 12,
+                "dirs": 3,
+                "content_docs": 9,
+                "semantic_units": 40,
+            },
+        }))
+        .expect("valid health response");
+        assert!(parsed.watcher_ok);
+        assert!(!parsed.crawling);
+        let counts = parsed.counts.expect("index counts");
+        assert_eq!(counts.nodes, 15);
+        assert_eq!(counts.content_docs, 9);
+        assert_eq!(counts.units, 40);
+
+        // The daemon's error arm still reports live flags without `state`;
+        // keep those flags and treat counts as unknown instead of discarding
+        // the whole response.
+        let flags_only = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": true,
+        }))
+        .expect("flags without counts");
+        assert!(flags_only.watcher_ok);
+        assert!(flags_only.crawling);
+        assert!(flags_only.counts.is_none());
+
+        // A pre-PR daemon cannot report live crawl state; make that distinct
+        // from a malformed response so Health can say the state is unavailable.
+        let err = parse_health_flags(&serde_json::json!({"watcher_ok": true}))
+            .expect_err("missing crawling");
+        assert!(err.contains("live scan state"), "got: {err}");
+        assert!(parse_health_flags(&serde_json::json!({"crawling": false})).is_err());
+    }
 }

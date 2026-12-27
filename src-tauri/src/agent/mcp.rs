@@ -614,7 +614,7 @@ fn run_search(
     let mut response = session
         .search_page(&composed, page_size, offset)
         .map_err(ToolFailure::Execution)?;
-    let hidden = policy.restrict_response(&mut response, offset);
+    policy.restrict_response(&mut response, offset);
 
     // Defense in depth: even a scoped query is filtered by the policy before
     // any path is returned to the model.
@@ -674,12 +674,7 @@ fn run_search(
     // Advance by the page size, not by what was returned: rows hidden by the
     // policy still occupy the page, and counting them out would repeat it.
     let consumed = offset.saturating_add(page_size);
-    let matched = if response.mode == "exhaustive" {
-        response.total
-    } else {
-        response.total.saturating_add(hidden)
-    };
-    let has_more = consumed < matched;
+    let has_more = consumed < response.total;
     let cursor_limit_reached = has_more && consumed >= MAX_OFFSET;
     let next_cursor = if cursor_limit_reached {
         // Switch to keyset pagination: the next page starts after the last
@@ -743,8 +738,10 @@ fn run_search_keyset(
         .search_page_after(&composed, page_size, start_after)
         .map_err(ToolFailure::Execution)?;
     policy.restrict_response(&mut response, 0);
-    // Exhaustive mode ignores the display limit, so cut the page here.
-    let has_more = response.results.len() > page_size;
+    // Exhaustive mode ignores the display limit, so cut the page here. An
+    // exactly full page stays open: the window itself is capped, so there can
+    // be matches after it.
+    let has_more = response.results.len() >= page_size;
     response.results.truncate(page_size);
 
     let paths: Vec<String> = response.results.iter().map(|r| r.path.clone()).collect();
@@ -1648,6 +1645,7 @@ mod tests {
             json!({"query": "needle", "page_size": 3}),
         ));
         assert_eq!(first["has_more"], true);
+        assert_eq!(first["total"], 4);
         let second = payload(&call(
             &fixture,
             "search",

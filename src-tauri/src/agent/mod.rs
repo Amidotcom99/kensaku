@@ -619,10 +619,9 @@ impl AgentPolicy {
     /// another folder with the same name, so dropping results is not enough:
     /// totals, facets and hints would still describe files outside the roots.
     ///
-    /// Returns how many results were hidden, which paging needs to tell a short
-    /// page from the last one.
-    pub fn restrict_response(&self, response: &mut SearchResponse, offset: usize) -> usize {
-        let mut hidden = 0;
+    /// An in-scope total keeps counting links that lead outside the roots:
+    /// paging relies on it, and a daemon response passes through here twice.
+    pub fn restrict_response(&self, response: &mut SearchResponse, offset: usize) {
         if !self.roots.is_empty() {
             let complete =
                 response.mode == "exhaustive" && response.results.len() == response.total;
@@ -631,7 +630,7 @@ impl AgentPolicy {
                 .results
                 .retain(|result| self.path_allowed(&result.path));
             // Links inside a root that lead outside it.
-            hidden = before - response.results.len();
+            let hidden = before - response.results.len();
 
             let mut scopes = response
                 .active_filters
@@ -647,8 +646,6 @@ impl AgentPolicy {
                 response.total = response.results.len();
             } else if !in_scope {
                 response.total = offset.saturating_add(response.results.len());
-            } else {
-                response.total = response.total.saturating_sub(hidden);
             }
             if !in_scope || hidden > 0 {
                 response.facets = Default::default();
@@ -661,7 +658,6 @@ impl AgentPolicy {
                 .retain(|hint| !hint.starts_with("did you mean"));
         }
         self.redact_snippets(&mut response.results);
-        hidden
     }
 
     /// Drops snippets of files the agent may find but not read, such as an

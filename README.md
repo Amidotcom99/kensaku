@@ -171,11 +171,11 @@ Stuck on something? [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) and [docs
 
 ## What's next
 
-- **A glass theme and more customization.** [Vote](https://github.com/yjid/kensaku/discussions/36)
-- **Launch apps too.** Type "term", open Terminal. [Vote](https://github.com/yjid/kensaku/discussions/37)
-- **Optional internet search,** off by default and kept separate from local results. [Vote](https://github.com/yjid/kensaku/discussions/38)
-- **macOS signing and notarization.** [Vote](https://github.com/yjid/kensaku/discussions/40)
-- **Find similar images and related files.** [Vote](https://github.com/yjid/kensaku/discussions/39)
+- **A glass theme and more customization.**
+- **Launch apps too.** Type "term", open Terminal.
+- **Optional internet search,** off by default and kept separate from local results.
+- **macOS signing and notarization.**
+- **Find similar images and related files.**
 
 Ideas with real use cases get built first. Share yours in [Discussions](https://github.com/yjid/kensaku/discussions).
 

@@ -671,7 +671,9 @@ fn run_search(
         .collect();
 
     let returned = results.len();
-    let consumed = offset.saturating_add(returned);
+    // Advance by the page size, not by what was returned: rows hidden by the
+    // policy still occupy the page, and counting them out would repeat it.
+    let consumed = offset.saturating_add(page_size);
     let has_more = consumed < response.total;
     let cursor_limit_reached = has_more && consumed >= MAX_OFFSET;
     let next_cursor = if cursor_limit_reached {

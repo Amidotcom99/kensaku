@@ -622,9 +622,12 @@ impl AgentPolicy {
         if !self.roots.is_empty() {
             let complete =
                 response.mode == "exhaustive" && response.results.len() == response.total;
+            let before = response.results.len();
             response
                 .results
                 .retain(|result| self.path_allowed(&result.path));
+            // Links inside a root that lead outside it.
+            let hidden = before - response.results.len();
 
             let mut scopes = response
                 .active_filters
@@ -640,8 +643,10 @@ impl AgentPolicy {
                 response.total = response.results.len();
             } else if !in_scope {
                 response.total = offset.saturating_add(response.results.len());
+            } else {
+                response.total = response.total.saturating_sub(hidden);
             }
-            if !in_scope {
+            if !in_scope || hidden > 0 {
                 response.facets = Default::default();
             }
             response
@@ -761,9 +766,16 @@ pub fn agent_scope_paths(roots: &[String], requested: Option<&str>) -> Result<Ve
             path
         ));
     }
+    // Indexed paths are absolute, so a relative root such as `.` has to be too.
+    let base = std::env::current_dir().unwrap_or_default();
     Ok(roots
         .iter()
-        .map(|root| normalize_scope_path(root))
+        .map(|root| {
+            let root = base.join(expand_tilde(root));
+            lexical_scope_path(&root.to_string_lossy())
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect())
 }
 
@@ -1420,6 +1432,15 @@ mod scope_tests {
             &roots,
             &link.join("ghost").to_string_lossy()
         ));
+    }
+
+    #[test]
+    fn relative_root_becomes_an_absolute_scope() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            agent_scope_paths(&[".".to_string()], None).unwrap(),
+            vec![cwd.to_string_lossy().into_owned()]
+        );
     }
 
     #[test]

@@ -837,23 +837,28 @@ impl MetadataDb {
         }
     }
 
-    /// Drops every semantic unit and re-queues all file nodes for embedding.
+    /// Drops semantic units made by any model other than `model_id` and
+    /// re-queues their files for embedding. Returns how many were dropped.
     ///
-    /// Used when the semantic model changed, because vectors from different
-    /// models are not comparable. The in-memory [`crate::embed::UnitStore`] is
-    /// cleared separately by the caller.
-    pub fn reset_semantic_index(&self) -> Result<(), String> {
+    /// Vectors from different models are not comparable. The in-memory
+    /// [`crate::embed::UnitStore`] is updated separately by the caller.
+    pub fn discard_units_from_other_models(&self, model_id: u32) -> Result<usize, String> {
         let conn = self.conn.lock();
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| format!("Failed to start semantic reset: {}", e))?;
-        tx.execute("DELETE FROM units", [])
+        tx.execute(
+            "UPDATE nodes SET indexed_gen = 0
+             WHERE id IN (SELECT node_id FROM units WHERE model_id != ?1)",
+            params![model_id],
+        )
+        .map_err(|e| format!("Failed to re-queue nodes for embedding: {}", e))?;
+        let dropped = tx
+            .execute("DELETE FROM units WHERE model_id != ?1", params![model_id])
             .map_err(|e| format!("Failed to clear semantic units: {}", e))?;
-        tx.execute("UPDATE nodes SET indexed_gen = 0 WHERE is_dir = 0", [])
-            .map_err(|e| format!("Failed to re-queue nodes for embedding: {}", e))?;
         tx.commit()
             .map_err(|e| format!("Failed to commit semantic reset: {}", e))?;
-        Ok(())
+        Ok(dropped)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2307,7 +2312,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_vectors_crud_and_reset_semantic_index() {
+    fn unit_vectors_crud_and_model_change() {
         let temp = TempDb::new("units-crud");
         let db = temp.db();
 
@@ -2334,10 +2339,12 @@ mod tests {
         let after_del = db.load_all_units().expect("load units after del");
         assert!(after_del.is_empty());
 
-        // Insert again and test reset_semantic_index
+        // Only units from another model are dropped
         db.insert_unit(node_id, 0, 50, 1, &vector).unwrap();
         assert_eq!(db.load_all_units().unwrap().len(), 1);
-        db.reset_semantic_index().expect("reset semantic index");
+        assert_eq!(db.discard_units_from_other_models(1).unwrap(), 0);
+        assert_eq!(db.load_all_units().unwrap().len(), 1);
+        assert_eq!(db.discard_units_from_other_models(2).unwrap(), 1);
         assert!(db.load_all_units().unwrap().is_empty());
     }
 

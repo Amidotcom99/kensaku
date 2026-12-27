@@ -479,27 +479,7 @@ impl IndexerManager {
         // embedding worker re-queues every node once it starts.
         if semantic_enabled && let Some(db) = metadata_store.read().db() {
             let expected_model_id = ModelRegistry::global().model_id;
-            match db.units_model_id() {
-                Ok(Some(existing_model_id)) if existing_model_id != expected_model_id => {
-                    match db.reset_semantic_index() {
-                        Ok(()) => {
-                            unit_store.write().clear();
-                            log::info!(
-                                "[Kensaku] Semantic model changed (units id {} -> {}); reset semantic index",
-                                existing_model_id,
-                                expected_model_id
-                            );
-                        }
-                        Err(e) => {
-                            crate::say_err!("[Kensaku] Failed to reset semantic index: {}", e);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    crate::say_err!("[Kensaku] Failed to read semantic model id: {}", e);
-                }
-            }
+            Self::discard_stale_units(&db, &unit_store, expected_model_id);
         }
 
         // Load persisted units from database. These are required for semantic
@@ -1726,8 +1706,12 @@ impl IndexerManager {
             // Start background embedding worker if semantic search is enabled
             if config_arc.read().semantic_enabled {
                 let mut eq_guard = embedding_queue.lock();
+                let model = ModelRegistry::global().clone();
+                // The model files can finish downloading during the crawl.
+                if let Some(db) = metadata.read().db() {
+                    Self::discard_stale_units(&db, &unit_store, model.model_id);
+                }
                 if eq_guard.is_none() {
-                    let model = ModelRegistry::global().clone();
                     let mut q = EmbeddingQueue::new(
                         model,
                         Arc::clone(&unit_store),
@@ -2352,43 +2336,29 @@ impl IndexerManager {
         marked
     }
 
-    /// Starts a crawl now, or as soon as the running one finishes. Used when
-    /// the OCR pack lands mid-crawl: a plain `start_indexing` would be a
-    /// no-op and the newly OCR-able images would wait for the next restart.
-    ///
-    /// Never crawls before the setup wizard is done: a pack download can
-    /// finish while the user has not chosen their folders yet, and the
-    /// config then still holds the default roots (the home directory), so
-    /// the wrong thing gets scanned and watched.
-    /// Clears semantic units that belong to a different embedding model, then
-    /// starts a crawl so they are rebuilt with the active one.
-    ///
-    /// The same reset runs at construction, which covered the restart case. It
-    /// did not cover downloading the model files while the app is running: the
-    /// units kept hashing vectors while queries used the real model, and two
-    /// different vector spaces compared against each other produce confident
-    /// nonsense. The registry now reloads on download and calls this.
-    pub fn on_semantic_model_changed(self: &Arc<Self>) {
-        let expected_model_id = crate::embed::ModelRegistry::global().model_id;
-        if let Some(db) = self.metadata.read().db() {
-            match db.units_model_id() {
-                Ok(Some(existing)) if existing != expected_model_id => {
-                    match db.reset_semantic_index() {
-                        Ok(()) => {
-                            self.unit_store.write().clear();
-                            crate::say_err!(
-                                "[Kensaku] Semantic model changed (units id {existing} -> {expected_model_id}); cleared semantic index for a rebuild"
-                            );
-                        }
-                        Err(e) => {
-                            crate::say_err!("[Kensaku] Failed to reset semantic index: {}", e)
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => crate::say_err!("[Kensaku] Failed to read semantic model id: {}", e),
+    fn discard_stale_units(
+        db: &metadata_db::MetadataDb,
+        unit_store: &RwLock<UnitStore>,
+        model_id: u32,
+    ) {
+        match db.discard_units_from_other_models(model_id) {
+            Ok(0) => {}
+            Ok(dropped) => {
+                unit_store.write().retain_model(model_id);
+                crate::say_err!(
+                    "[Kensaku] Semantic model changed (now {model_id}); rebuilding {dropped} semantic units"
+                );
             }
+            Err(e) => crate::say_err!("[Kensaku] Failed to reset semantic index: {}", e),
         }
+    }
+
+    /// Rebuilds semantic units after the model files finish downloading.
+    ///
+    /// The units are cleared at the end of a crawl, not here: a running crawl
+    /// holds a transaction on the shared connection, so a reset now would fail,
+    /// and that crawl keeps adding vectors from the model it started with.
+    pub fn on_semantic_model_changed(self: &Arc<Self>) {
         self.start_indexing_when_idle();
     }
 
@@ -2407,6 +2377,14 @@ impl IndexerManager {
         config.save()
     }
 
+    /// Starts a crawl now, or as soon as the running one finishes. Used when
+    /// the OCR pack lands mid-crawl: a plain `start_indexing` would be a
+    /// no-op and the newly OCR-able images would wait for the next restart.
+    ///
+    /// Never crawls before the setup wizard is done: a pack download can
+    /// finish while the user has not chosen their folders yet, and the
+    /// config then still holds the default roots (the home directory), so
+    /// the wrong thing gets scanned and watched.
     pub fn start_indexing_when_idle(self: &Arc<Self>) {
         if !self.config.read().is_setup_complete {
             return;
@@ -2781,6 +2759,46 @@ mod tests {
         crawl.join().unwrap();
         query.join().unwrap();
         assert_eq!(hits, Ok(5), "query starved by yielding extraction workers");
+    }
+
+    #[test]
+    fn stale_units_are_discarded_once_the_crawl_has_committed() {
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-stale-units-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db = metadata_db::MetadataDb::open_in_dir(&dir).unwrap();
+        let store = RwLock::new(UnitStore::new(4));
+        let mut file = entry(1, 1, false);
+        file.path = dir.join("a.txt");
+        let old = db.upsert(&file).unwrap();
+        file.path = dir.join("b.txt");
+        let current = db.upsert(&file).unwrap();
+        let count = || db.load_all_units().unwrap().len();
+
+        // The model changes while a crawl is still writing old vectors.
+        db.begin_transaction().unwrap();
+        db.insert_unit(old, 0, 1, 1, &[1, 2, 3, 4]).unwrap();
+        db.insert_unit(current, 0, 1, 2, &[1, 2, 3, 4]).unwrap();
+        for node in [old, current] {
+            db.update_node_indexed_gen(node, 1, None).unwrap();
+        }
+        db.load_units_into(&mut store.write()).unwrap();
+        IndexerManager::discard_stale_units(&db, &store, 2);
+        assert_eq!(count(), 2, "an open crawl transaction blocks the reset");
+        db.commit_transaction().unwrap();
+
+        // Vectors from the active model stay, and only the old file is queued.
+        IndexerManager::discard_stale_units(&db, &store, 2);
+        assert_eq!(count(), 1);
+        assert_eq!(store.read().len(), 1);
+        assert_eq!(store.read().get_unit(0).unwrap().node_id, current);
+        let queued = db.get_nodes_for_embedding(10).unwrap();
+        assert_eq!(queued.iter().map(|n| n.0).collect::<Vec<_>>(), [old]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn entry(modified: u64, size: u64, content_pending: bool) -> FileEntry {

@@ -18,6 +18,10 @@ versioning: [SemVer](https://semver.org/).
   workers paused for a running search on the same threads that search needed, so
   each could wait for the other forever. Pausing indexing could block search the
   same way. Extraction now has its own threads.
+- **Search by meaning works after the first scan, without a restart.** If the
+  model finished downloading while that scan was still running, the index kept
+  data from the temporary fallback model, which search then ignored. It is now
+  rebuilt when the scan ends.
 - **A category chip no longer opens an empty list when it shows a count**
   (#263). Counts cover every match but rows load a page at a time, so a match
   past the first page was counted and never shown. Picking such a category now

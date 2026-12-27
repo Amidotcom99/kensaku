@@ -455,10 +455,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                         manager.search_page(&query, limit, offset, with_snippets)
                     }?;
                     if let Some(policy) = policy.as_ref() {
-                        response
-                            .results
-                            .retain(|result| policy.path_allowed(&result.path));
-                        policy.redact_snippets(&mut response.results);
+                        policy.restrict_response(&mut response, offset);
                     }
                     serde_json::to_value(response).map_err(|e| e.to_string())
                 })

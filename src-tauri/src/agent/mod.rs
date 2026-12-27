@@ -129,10 +129,7 @@ impl HeadlessIndex {
         };
         let query = policy.scope_query(query)?;
         let mut response = self.search_page(&query, limit, 0)?;
-        response
-            .results
-            .retain(|result| policy.path_allowed(&result.path));
-        policy.redact_snippets(&mut response.results);
+        policy.restrict_response(&mut response, 0);
         Ok(response)
     }
 
@@ -614,6 +611,47 @@ impl AgentPolicy {
 
     pub fn read_allowed(&self, path: &str) -> bool {
         agent_read_allowed(&self.roots, &self.excluded_extensions, path)
+    }
+
+    /// Limits a response to what the agent may see.
+    ///
+    /// A folder name that is not indexed where the caller says can resolve to
+    /// another folder with the same name, so dropping results is not enough:
+    /// totals, facets and hints would still describe files outside the roots.
+    pub fn restrict_response(&self, response: &mut SearchResponse, offset: usize) {
+        if !self.roots.is_empty() {
+            let complete =
+                response.mode == "exhaustive" && response.results.len() == response.total;
+            response
+                .results
+                .retain(|result| self.path_allowed(&result.path));
+
+            let mut scopes = response
+                .active_filters
+                .iter()
+                .filter(|filter| filter.filter_type == "in" && !filter.negated)
+                .peekable();
+            let in_scope = scopes.peek().is_some()
+                && scopes.all(|filter| {
+                    Path::new(&filter.value).is_absolute() && self.path_allowed(&filter.value)
+                });
+
+            if complete {
+                response.total = response.results.len();
+            } else if !in_scope {
+                response.total = offset.saturating_add(response.results.len());
+            }
+            if !in_scope {
+                response.facets = Default::default();
+            }
+            response
+                .active_filters
+                .retain(|filter| filter.filter_type != "in" || self.path_allowed(&filter.value));
+            response
+                .hints
+                .retain(|hint| !hint.starts_with("did you mean"));
+        }
+        self.redact_snippets(&mut response.results);
     }
 
     /// Drops snippets of files the agent may find but not read, such as an

@@ -614,7 +614,7 @@ fn run_search(
     let mut response = session
         .search_page(&composed, page_size, offset)
         .map_err(ToolFailure::Execution)?;
-    policy.redact_snippets(&mut response.results);
+    policy.restrict_response(&mut response, offset);
 
     // Defense in depth: even a scoped query is filtered by the policy before
     // any path is returned to the model.
@@ -626,14 +626,9 @@ fn run_search(
             .iter()
             .skip(offset)
             .take(page_size)
-            .filter(|result| policy.path_allowed(&result.path))
             .collect()
     } else {
-        response
-            .results
-            .iter()
-            .filter(|result| policy.path_allowed(&result.path))
-            .collect()
+        response.results.iter().collect()
     };
 
     let paths: Vec<String> = page.iter().map(|result| result.path.clone()).collect();
@@ -740,10 +735,7 @@ fn run_search_keyset(
     let mut response = session
         .search_page_after(&composed, page_size, start_after)
         .map_err(ToolFailure::Execution)?;
-    response
-        .results
-        .retain(|result| policy.path_allowed(&result.path));
-    policy.redact_snippets(&mut response.results);
+    policy.restrict_response(&mut response, 0);
 
     let paths: Vec<String> = response.results.iter().map(|r| r.path.clone()).collect();
     let snippets = snippet_query

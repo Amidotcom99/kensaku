@@ -481,11 +481,10 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
         };
         match session.search_page(&query, limit, 0) {
             Ok(mut response) => {
-                policy.redact_snippets(&mut response.results);
+                policy.restrict_response(&mut response, 0);
                 let results: Vec<Value> = response
                     .results
                     .iter()
-                    .filter(|result| policy.path_allowed(&result.path))
                     .map(|result| {
                         json!({
                             "path": result.path,
@@ -922,7 +921,24 @@ mod tests {
             let files = [
                 (public.join("notes.txt"), "public needle note"),
                 (private.join("secret.txt"), "private needle secret"),
+                (private.join("ghost").join("hidden.txt"), "needle hidden"),
             ];
+            let ghost = private.join("ghost");
+            std::fs::create_dir_all(&ghost).unwrap();
+            db.upsert(&FileEntry {
+                id: 100,
+                path: ghost,
+                name: "ghost".to_string(),
+                extension: None,
+                size: 0,
+                modified: 0,
+                is_dir: true,
+                dev: 0,
+                ino: 0,
+                char_bloom: crate::search::fuzzy::compute_char_mask("ghost"),
+                content_pending: false,
+            })
+            .unwrap();
             for (idx, (path, content)) in files.iter().enumerate() {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 std::fs::write(path, content).unwrap();
@@ -1023,6 +1039,23 @@ mod tests {
             "out-of-scope in: token must be rejected, got: {error}"
         );
         assert!(payload.get("results").is_none());
+
+        // A missing folder inside the root shares its name with an indexed
+        // folder outside it: neither its files nor their count may show.
+        let ghost = public.join("ghost");
+        for query in ["needle", "mode:exhaustive needle", "mode:exhaustive"] {
+            let query = format!("{query} in:\"{}\"", ghost.to_string_lossy());
+            let response = handle_rest_search(&rest_search_request(&query), &state);
+            let payload: Value = serde_json::from_slice(&response.body).unwrap();
+            let results = payload["results"].as_array().unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| !result["path"].as_str().unwrap().contains("private")),
+                "{query}: {payload}"
+            );
+            assert_eq!(payload["total"], results.len(), "{query}: {payload}");
+        }
 
         // A leading directory-looking word is implicit scope syntax, not text.
         let implicit = format!("{}{} needle", private.display(), std::path::MAIN_SEPARATOR);

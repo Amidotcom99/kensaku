@@ -2278,6 +2278,14 @@ impl CompiledFilter {
             // Both needles are already lowercased when compiled, and these
             // run once per file in the corpus, so match without allocating.
             CompiledFilter::Name(name) => contains_ignore_case(&entry.name, name),
+            // An absolute folder means that folder, not every path containing
+            // its text: `/a/docs` must not match `/a/docs-old`.
+            CompiledFilter::Path(folder) if std::path::Path::new(folder).is_absolute() => {
+                let folder = path_key(folder);
+                path_key(&entry.path.to_string_lossy())
+                    .strip_prefix(folder.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }
             CompiledFilter::Path(path_substr) => {
                 contains_ignore_case(&entry.path.to_string_lossy(), path_substr)
             }
@@ -3675,6 +3683,15 @@ mod tests {
         let paths = search("project-notes");
         assert!(paths.iter().any(|path| path == named), "{paths:?}");
         assert_eq!(search("project-notes read"), vec![readme]);
+    }
+
+    #[test]
+    fn absolute_folder_filter_stops_at_the_folder_name() {
+        let root = if cfg!(windows) { "C:/a" } else { "/a" };
+        let filter = CompiledFilter::from(&Filter::Path(format!("{root}/docs")));
+        let matches = |path: &str| filter.matches(&entry(1, &format!("{root}/{path}"), "x.txt"));
+        assert!(matches("docs/x.txt"));
+        assert!(!matches("docs-old/x.txt"));
     }
 
     #[test]

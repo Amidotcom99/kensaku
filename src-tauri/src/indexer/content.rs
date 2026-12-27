@@ -1625,7 +1625,8 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
         file.take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = String::from_utf8_lossy(&buffer);
+        let text = crate::indexer::extract::text::decode_utf16_bom(&buffer)
+            .unwrap_or_else(|| String::from_utf8_lossy(&buffer).into_owned());
         return ContentIndex::extract_snippet_from_text(&text, query);
     }
 
@@ -2575,6 +2576,27 @@ mod tests {
                 "{extension} snippet"
             );
         }
+    }
+
+    #[test]
+    fn utf16_script_snippet_uses_the_text_decoder() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-utf16-snippet-{}-{nanos}.ps1",
+            std::process::id()
+        ));
+        let line = "Write-Output \"utf16-needle\"";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in line.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let snippet = snippet_for_path(&path, "utf16-needle");
+        let _ = fs::remove_file(&path);
+        assert_eq!(snippet.as_deref(), Some(line));
     }
 
     #[test]

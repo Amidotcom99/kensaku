@@ -163,6 +163,38 @@ impl MetadataDb {
             );
         }
 
+        // Extensions admitted to content indexing after an index was built
+        // (#296). Their rows are unchanged on disk, so the crawl would skip
+        // them and leave the files name-only. Queue them once; this is
+        // independent of CONTENT_SCHEMA_VERSION so existing v4 indexes
+        // migrate without rebuilding unrelated content.
+        const CONTENT_ADMISSION_VERSION: &str = "2";
+        let stored_admission: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'content_admission_version'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if stored_admission.as_deref() != Some(CONTENT_ADMISSION_VERSION) {
+            if let Err(e) = conn.execute(
+                "UPDATE nodes SET content_pending = 1
+                 WHERE is_dir = 0 AND lower(extension) IN ('ps1','bat','scala','dart')",
+                [],
+            ) {
+                eprintln!("[Kensaku] Failed to queue new content extensions: {}", e);
+            }
+            if let Err(e) = conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('content_admission_version', ?1)",
+                [CONTENT_ADMISSION_VERSION],
+            ) {
+                eprintln!(
+                    "[Kensaku] Failed to record content admission version: {}",
+                    e
+                );
+            }
+        }
+
         // Must run after the `dev`/`ino` columns are guaranteed to exist.
         if let Err(e) = conn.execute(
             "CREATE INDEX IF NOT EXISTS nodes_dev_ino ON nodes(dev, ino)",
@@ -1950,6 +1982,78 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn reopening_an_index_queues_newly_admitted_script_extensions() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-metadata-admission-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp db dir");
+        let db_path = dir.join("metadata.db");
+        let script = dir.join("script.ps1");
+        let batch = dir.join("build.bat");
+        let scala = dir.join("App.scala");
+        let dart = dir.join("main.dart");
+        let doc = dir.join("notes.txt");
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("open temp db");
+            for path in [&script, &batch, &scala, &dart, &doc] {
+                db.upsert(&entry(path, false)).expect("insert row");
+            }
+            // Simulate an index created before these extensions were admitted.
+            db.conn
+                .lock()
+                .execute(
+                    "DELETE FROM meta WHERE key = 'content_admission_version'",
+                    [],
+                )
+                .expect("drop marker");
+        }
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("reopen temp db");
+            let loaded = db.load_all().expect("load nodes");
+            for path in [&script, &batch, &scala, &dart] {
+                assert!(
+                    loaded
+                        .iter()
+                        .find(|e| e.path == *path)
+                        .unwrap()
+                        .content_pending,
+                    "{} should be queued",
+                    path.display()
+                );
+            }
+            assert!(
+                !loaded
+                    .iter()
+                    .find(|e| e.path == doc)
+                    .unwrap()
+                    .content_pending,
+                "unrelated files must not be queued"
+            );
+            db.clear_content_pending(&script).expect("clear pending");
+        }
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("reopen again");
+            let loaded = db.load_all().expect("load nodes");
+            assert!(
+                !loaded
+                    .iter()
+                    .find(|e| e.path == script)
+                    .unwrap()
+                    .content_pending,
+                "the backfill must only run once"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

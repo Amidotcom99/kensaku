@@ -2,8 +2,8 @@
 
 This directory is a [Scoop](https://scoop.sh) bucket for Kensaku's Windows
 portable build. It supports x64 and ARM64 and uses the portable ZIPs from
-[GitHub Releases](https://github.com/yjid/kensaku/releases); each contains an
-Authenticode-signed `kensaku.exe`.
+[GitHub Releases](https://github.com/yjid/kensaku/releases); each contains a
+`kensaku.exe` signed with a test certificate for now.
 
 ```powershell
 scoop bucket add kensaku https://github.com/yjid/kensaku.git

@@ -43,7 +43,9 @@ curl -fsSL https://github.com/yjid/kensaku/releases/latest/download/install.sh |
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/releases/latest/download/install.ps1 | iex"
 ```
 
-- Downloads the Authenticode-signed NSIS setup, checks its SHA-256 and signature,
+- **Currently stops at the signature check,** because the installers are signed
+  with a test certificate. Use winget or the setup file from Releases for now.
+- Downloads the NSIS setup, checks its SHA-256 and signature,
   and installs per-user. No UAC prompt.
 - The installer runs with `/P /UPDATE` (progress) or `/S /UPDATE` with
   `-Silent`; `/UPDATE` preserves `%APPDATA%\kensaku` and the index.
@@ -59,7 +61,8 @@ scoop install kensaku
 ```
 
 - Installs the x64 or ARM64 portable ZIP with no admin rights. Scoop verifies its
-  SHA-256 before extraction; `kensaku.exe` inside is Authenticode-signed.
+  SHA-256 before extraction; `kensaku.exe` inside is signed with a test
+  certificate for now.
 - Update with `scoop update kensaku` after quitting Kensaku from the system tray.
   Scoop owns updates for this copy; the in-app updater stays disabled.
 - Settings, the index, OCR state, and models persist across updates.
@@ -148,10 +151,11 @@ Download from [Releases](https://github.com/yjid/kensaku/releases).
 ### Signing
 
 **Windows.** Installers, the portable `kensaku.exe` and the Windows CLI are
-Authenticode-signed through [SignPath Foundation](https://signpath.org/), so
-the publisher name appears in the UAC prompt and SmartScreen reputation can
-build. SignPath Foundation vouches that the binary was built from this
-repository; the private key never leaves their HSM. Verify with:
+Authenticode-signed through [SignPath Foundation](https://signpath.org/). For
+now they use a test certificate that Windows does not trust, so it may show
+"Unknown publisher" and the command below reports `UnknownError`. Check the file
+against `SHA256SUMS` instead. Once the trusted certificate is issued, it should
+report `Valid`:
 
 ```powershell
 Get-AuthenticodeSignature .\kensaku_<ver>_x64-setup.exe | Format-List Status, SignerCertificate

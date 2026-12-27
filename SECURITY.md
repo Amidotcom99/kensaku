@@ -81,7 +81,8 @@ should still be added to exclusions.
 
 ## Release integrity
 
-Windows release builds are Authenticode-signed through SignPath Foundation; the
+Windows release builds are Authenticode-signed through SignPath Foundation,
+currently with a test certificate that Windows does not trust; the
 release workflow fails rather than ship an unsigned Windows installer. macOS
 builds are not signed or notarized yet, and Intel Macs have no bundled ONNX
 Runtime (PP-OCR falls back to Tesseract there).

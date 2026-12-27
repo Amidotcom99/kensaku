@@ -153,9 +153,10 @@ Download from [Releases](https://github.com/yjid/kensaku/releases).
 **Windows.** Installers, the portable `kensaku.exe` and the Windows CLI are
 Authenticode-signed through [SignPath Foundation](https://signpath.org/). For
 now they use a test certificate that Windows does not trust, so it may show
-"Unknown publisher" and the command below reports `UnknownError`. Check the file
-against `SHA256SUMS` instead. Once the trusted certificate is issued, it should
-report `Valid`:
+"Unknown publisher" and the command below reports `UnknownError`. Check the
+downloaded file against `SHA256SUMS` instead; for the portable version, check the
+ZIP before you extract it. Once the trusted certificate is issued, the command
+should report `Valid`:
 
 ```powershell
 Get-AuthenticodeSignature .\kensaku_<ver>_x64-setup.exe | Format-List Status, SignerCertificate

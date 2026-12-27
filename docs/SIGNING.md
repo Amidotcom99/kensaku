@@ -64,8 +64,11 @@ SignPath returns for an unknown organization *and* for a valid token without
 membership in the organization, so it cannot tell the two apart. Check the
 organization ID first, then the token.
 
-The first signing request may wait for manual approval in SignPath. The
-workflow waits up to 60 minutes (`wait-for-completion-timeout-in-seconds`).
+If the signing policy requires approval, someone has to approve every request in
+SignPath while the build runs. One release makes six requests: the app, the
+installers and the CLI, each for x64 and ARM64. The installer requests only
+appear after the app requests are approved. The workflow waits up to 60 minutes
+for each one (`wait-for-completion-timeout-in-seconds`), then fails.
 
 ## Rollout order
 
@@ -121,8 +124,10 @@ Get-AuthenticodeSignature .\kensaku_1.0.19_x64-setup.exe |
   Format-List Status, SignerCertificate, TimeStamperCertificate
 ```
 
-`Status` should be `Valid` and the signer should be SignPath Foundation
-signing on behalf of the Kensaku project.
+With `release-signing`, `Status` should be `Valid` and the signer should be
+SignPath Foundation signing on behalf of the Kensaku project. Releases signed
+with `test-signing`, including 1.0.20 and 1.0.21, report `UnknownError` and a
+test certificate instead.
 
 Any platform:
 

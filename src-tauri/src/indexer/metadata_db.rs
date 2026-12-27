@@ -837,6 +837,18 @@ impl MetadataDb {
         }
     }
 
+    /// Whether any stored vector came from a model other than `model_id`.
+    pub fn has_units_from_other_models(&self, model_id: u32) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM units WHERE model_id != ?1)",
+                params![model_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to check semantic model ids: {}", e))
+    }
+
     /// Drops every semantic unit and re-queues all file nodes for embedding.
     ///
     /// Used when the semantic model changed, because vectors from different

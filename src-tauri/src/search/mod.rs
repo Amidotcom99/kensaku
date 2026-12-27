@@ -2245,6 +2245,7 @@ enum CompiledFilter {
     Lang(String),
     Name(String),
     Path(String),
+    PathText(String),
     Not(Box<CompiledFilter>),
 }
 
@@ -2259,7 +2260,11 @@ impl CompiledFilter {
             Filter::Lang(l) => CompiledFilter::Lang(l.to_lowercase()),
             Filter::Name(n) => CompiledFilter::Name(n.to_lowercase()),
             Filter::Path(p) => CompiledFilter::Path(p.to_lowercase()),
-            Filter::Not(inner) => CompiledFilter::Not(Box::new(CompiledFilter::from(inner))),
+            // `-/node_modules` excludes that text anywhere in the path.
+            Filter::Not(inner) => CompiledFilter::Not(Box::new(match &**inner {
+                Filter::Path(text) => CompiledFilter::PathText(text.to_lowercase()),
+                other => CompiledFilter::from(other),
+            })),
         }
     }
 
@@ -2286,7 +2291,7 @@ impl CompiledFilter {
                     .strip_prefix(folder.trim_end_matches('/'))
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             }
-            CompiledFilter::Path(path_substr) => {
+            CompiledFilter::Path(path_substr) | CompiledFilter::PathText(path_substr) => {
                 contains_ignore_case(&entry.path.to_string_lossy(), path_substr)
             }
             CompiledFilter::Not(inner) => !inner.matches(entry),
@@ -3692,6 +3697,13 @@ mod tests {
         let matches = |path: &str| filter.matches(&entry(1, &format!("{root}/{path}"), "x.txt"));
         assert!(matches("docs/x.txt"));
         assert!(!matches("docs-old/x.txt"));
+
+        let exclude = CompiledFilter::from(&Filter::Not(Box::new(Filter::Path(
+            "/node_modules".to_string(),
+        ))));
+        let nested = format!("{root}/project/node_modules/index.js");
+        assert!(!exclude.matches(&entry(1, &nested, "index.js")));
+        assert!(exclude.matches(&entry(1, &format!("{root}/project/index.js"), "index.js")));
     }
 
     #[test]

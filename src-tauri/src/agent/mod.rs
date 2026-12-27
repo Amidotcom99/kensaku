@@ -697,7 +697,13 @@ impl AgentPolicy {
         // roots stay in that case.
         let has_scope = crate::query::lexer::tokenize(raw_query)
             .iter()
-            .any(|token| match token {
+            .enumerate()
+            .any(|(index, token)| match token {
+                crate::query::lexer::Token::Word(word) => {
+                    index == 0
+                        && crate::query::parser::is_directory_like(word)
+                        && resolved_scope_path(word).is_dir()
+                }
                 crate::query::lexer::Token::KeyValue {
                     negated: false,
                     key,
@@ -1440,6 +1446,11 @@ mod scope_tests {
         std::fs::create_dir_all(&sub).unwrap();
         let narrow = format!("needle in:\"{}\"", sub.display());
         assert_eq!(policy.scope_query(&narrow).unwrap(), narrow);
+        #[cfg(unix)]
+        {
+            let leading = format!("{}/ needle", sub.display());
+            assert_eq!(policy.scope_query(&leading).unwrap(), leading);
+        }
         let ghost = format!("needle in:\"{}\"", root.join("ghost").display());
         assert_ne!(policy.scope_query(&ghost).unwrap(), ghost);
 

@@ -2336,25 +2336,20 @@ impl IndexerManager {
         marked
     }
 
-    /// Clears all semantic units when any came from a model other than
-    /// `model_id`: vectors from different models are not comparable.
     fn discard_stale_units(
         db: &metadata_db::MetadataDb,
         unit_store: &RwLock<UnitStore>,
         model_id: u32,
     ) {
-        let result = db.has_units_from_other_models(model_id).and_then(|stale| {
-            if stale {
-                db.reset_semantic_index()?;
-                unit_store.write().clear();
+        match db.discard_units_from_other_models(model_id) {
+            Ok(0) => {}
+            Ok(dropped) => {
+                unit_store.write().retain_model(model_id);
                 crate::say_err!(
-                    "[Kensaku] Semantic model changed (now {model_id}); cleared semantic index for a rebuild"
+                    "[Kensaku] Semantic model changed (now {model_id}); rebuilding {dropped} semantic units"
                 );
             }
-            Ok(())
-        });
-        if let Err(e) = result {
-            crate::say_err!("[Kensaku] Failed to reset semantic index: {}", e);
+            Err(e) => crate::say_err!("[Kensaku] Failed to reset semantic index: {}", e),
         }
     }
 
@@ -2777,28 +2772,30 @@ mod tests {
         let store = RwLock::new(UnitStore::new(4));
         let mut file = entry(1, 1, false);
         file.path = dir.join("a.txt");
-        let node = db.upsert(&file).unwrap();
+        let old = db.upsert(&file).unwrap();
+        file.path = dir.join("b.txt");
+        let current = db.upsert(&file).unwrap();
         let count = || db.load_all_units().unwrap().len();
 
         // The model changes while a crawl is still writing old vectors.
         db.begin_transaction().unwrap();
-        db.insert_unit(node, 0, 1, 2, &[1, 2, 3, 4]).unwrap();
-        db.insert_unit(node, 1, 2, 1, &[1, 2, 3, 4]).unwrap();
-        db.update_node_indexed_gen(node, 1, None).unwrap();
+        db.insert_unit(old, 0, 1, 1, &[1, 2, 3, 4]).unwrap();
+        db.insert_unit(current, 0, 1, 2, &[1, 2, 3, 4]).unwrap();
+        for node in [old, current] {
+            db.update_node_indexed_gen(node, 1, None).unwrap();
+        }
         db.load_units_into(&mut store.write()).unwrap();
         IndexerManager::discard_stale_units(&db, &store, 2);
         assert_eq!(count(), 2, "an open crawl transaction blocks the reset");
         db.commit_transaction().unwrap();
 
-        IndexerManager::discard_stale_units(&db, &store, 2);
-        assert_eq!(count(), 0);
-        assert_eq!(store.read().len(), 0);
-        assert_eq!(db.get_nodes_for_embedding(10).unwrap().len(), 1);
-
-        // Vectors from the active model stay.
-        db.insert_unit(node, 0, 1, 2, &[1, 2, 3, 4]).unwrap();
+        // Vectors from the active model stay, and only the old file is queued.
         IndexerManager::discard_stale_units(&db, &store, 2);
         assert_eq!(count(), 1);
+        assert_eq!(store.read().len(), 1);
+        assert_eq!(store.read().get_unit(0).unwrap().node_id, current);
+        let queued = db.get_nodes_for_embedding(10).unwrap();
+        assert_eq!(queued.iter().map(|n| n.0).collect::<Vec<_>>(), [old]);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -923,22 +923,26 @@ mod tests {
                 (private.join("secret.txt"), "private needle secret"),
                 (private.join("ghost").join("hidden.txt"), "needle hidden"),
             ];
-            let ghost = private.join("ghost");
-            std::fs::create_dir_all(&ghost).unwrap();
-            db.upsert(&FileEntry {
-                id: 100,
-                path: ghost,
-                name: "ghost".to_string(),
-                extension: None,
-                size: 0,
-                modified: 0,
-                is_dir: true,
-                dev: 0,
-                ino: 0,
-                char_bloom: crate::search::fuzzy::compute_char_mask("ghost"),
-                content_pending: false,
-            })
-            .unwrap();
+            // Folders are indexed too, so scopes resolve as they do in the app.
+            std::fs::create_dir_all(private.join("ghost")).unwrap();
+            let folders = [public.clone(), private.clone(), private.join("ghost")];
+            for (idx, path) in folders.into_iter().enumerate() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                db.upsert(&FileEntry {
+                    id: idx as u64 + 100,
+                    char_bloom: crate::search::fuzzy::compute_char_mask(&name),
+                    path,
+                    name,
+                    extension: None,
+                    size: 0,
+                    modified: 0,
+                    is_dir: true,
+                    dev: 0,
+                    ino: 0,
+                    content_pending: false,
+                })
+                .unwrap();
+            }
             for (idx, (path, content)) in files.iter().enumerate() {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 std::fs::write(path, content).unwrap();

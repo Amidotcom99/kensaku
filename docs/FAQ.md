@@ -97,8 +97,8 @@ No. A GUI lock makes a second launch hand its request to the running app and
 exit; the first window is shown (or toggled) instead of a second copy starting.
 
 **Is the app signed?**
-Windows builds are signed, though SmartScreen can still warn about a brand-new
-release. macOS builds are not signed yet, so the first launch needs right-click →
+Not with a trusted certificate yet. Windows builds use a test certificate, so
+Windows may show "Unknown publisher". macOS builds are not signed yet, so the first launch needs right-click →
 Open (or `xattr -dr com.apple.quarantine`). See [`INSTALL.md`](INSTALL.md#signing).
 
 **Does it update itself?**

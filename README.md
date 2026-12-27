@@ -97,6 +97,8 @@ curl -fsSL https://github.com/yjid/kensaku/releases/latest/download/install.sh |
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/yjid/kensaku/releases/latest/download/install.ps1 | iex"
 ```
 
+> **Windows:** this command currently stops at its signature check, because the installers are signed with a test certificate. Use winget below or the setup file from [Releases](https://github.com/yjid/kensaku/releases/latest) for now.
+
 Both install per user, so no admin prompt. Want to read the script first? Download it, check it, then run it with `--dry-run`. Manual downloads, system-wide installs, and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md).
 
 **Package managers**
@@ -115,7 +117,7 @@ scoop bucket add kensaku https://github.com/yjid/kensaku.git
 scoop install kensaku
 ```
 
-Scoop verifies the portable ZIP's SHA-256; `kensaku.exe` inside is Authenticode-signed.
+Scoop verifies the portable ZIP's SHA-256; `kensaku.exe` inside is signed with a test certificate for now.
 Scoop owns updates for this copy and preserves your settings and index across updates.
 Quit Kensaku from the system tray before updating or uninstalling. The package
 removes only its own Start-at-sign-in entry on uninstall.
@@ -172,7 +174,7 @@ Full details: [docs/PRIVACY.md](docs/PRIVACY.md) and [SECURITY.md](SECURITY.md).
 
 ## Good to know
 
-- Windows builds are code-signed. macOS builds aren't signed or notarized yet.
+- Windows builds are signed with a test certificate until the trusted one is issued, so Windows may show "Unknown publisher". macOS builds aren't signed or notarized yet.
 - Thumbnails are shown for images only. Documents and code show file-type icons.
 - Windows gets the most real-world testing so far. macOS and Linux feedback is especially welcome.
 

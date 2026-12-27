@@ -17,9 +17,10 @@ one pass, and each failing row names its own fix.
   run the installer again after the draft is published.
 - **SHA-256 mismatch:** re-download from GitHub Releases. Do not bypass the
   check; it means the file changed in transit or the mirror is stale.
-- **Windows “signature is NotSigned/UnknownError”:** the release installer is
-  Authenticode-signed. Do not use `-SkipSignatureCheck` unless you built the
-  installer locally. Re-download from the official release.
+- **Windows “signature is NotSigned/UnknownError”:** `UnknownError` is expected
+  for now, because the installers are signed with a test certificate. Use winget
+  or the setup file from Releases, and check it against `SHA256SUMS`.
+  `NotSigned` is not expected: re-download from the official release.
 - **Linux AppImage will not start:** install FUSE (`libfuse2` on Ubuntu 22.04,
   `libfuse2t64` on 24.04) or rerun the installer with `--system` to use the
   `.deb`/`.rpm` instead.
@@ -82,11 +83,11 @@ Then check the file against `SHA256SUMS` from the release page before trusting i
 
 ## Windows shows "Unknown publisher"
 
-The installer and app are Authenticode-signed through SignPath Foundation. A
-brand-new release can still show a SmartScreen reputation warning; choose
-**More info → Run anyway**, or verify the download against `SHA256SUMS` first.
-If `Get-AuthenticodeSignature` reports `NotSigned` or an invalid status, do not
-run it; re-download from GitHub Releases.
+The installer and app are signed with a test certificate until the trusted one is
+issued. Check the download against `SHA256SUMS`, then choose **More info → Run
+anyway**. `Get-AuthenticodeSignature` reports `UnknownError` for now. If it
+reports `NotSigned` or `HashMismatch`, do not run the file; re-download it from
+GitHub Releases.
 
 ## OCR says "Indra read nothing in its self-test"
 

@@ -596,7 +596,8 @@ jobs:
       - name: Stage release assets
         run: |
           mkdir -p release
-          find artifacts -type f \
+          # `tools` holds the bundler's own AppImages, which are not ours to ship.
+          find artifacts -type d -name tools -prune -o -type f \
             \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
                -o -name '*.AppImage.sig' -o -name '*.dmg' -o -name '*.msi' \
                -o -name '*-setup.exe' -o -name '*-setup.exe.sig' \

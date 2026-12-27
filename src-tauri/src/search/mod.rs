@@ -1,10 +1,10 @@
 pub mod fuzzy;
 
 use crate::embed::{ExactScanner, ModelRegistry, UnitStore};
-use crate::indexer::content::{ContentFilters, ContentIndex, FieldKind};
+use crate::indexer::content::{ContentFilters, ContentGroup, ContentIndex, FieldKind};
 use crate::indexer::metadata::MetadataStore;
 use crate::indexer::walker::FileEntry;
-use crate::query::ast::{ActiveFilterDto, Filter, Mode, TermField};
+use crate::query::ast::{ActiveFilterDto, Filter, Mode, Term, TermField};
 use crate::query::parse_query;
 use crate::search::fuzzy::FuzzySearcher;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ const EXHAUSTIVE_LIMIT: usize = 10_000;
 pub enum MatchType {
     FileName,
     Content,
-    /// Found by the folded/trigram fallback after exact matches ran short.
+    /// Found by the folded/trigram tier for a look-alike or spelling variant.
     ContentFolded,
     Semantic,
     Visual,
@@ -894,9 +894,26 @@ impl SearchDispatcher {
         // Pre-compile filters once per query (lowercase strings, intern extensions)
         let compiled_filters: Vec<CompiledFilter> =
             parsed.filters.iter().map(CompiledFilter::from).collect();
+        // `path:` terms must constrain every tier, not just fuzzy filename
+        // matching: a BM25 content hit outside the requested path would
+        // otherwise be merged because fusion only checks candidate membership.
+        let path_constraints: Vec<String> = parsed
+            .terms
+            .iter()
+            .filter(|t| !t.is_regex && matches!(t.field, TermField::Path))
+            .map(|t| path_key(&t.text))
+            .filter(|t| !t.trim().is_empty())
+            .collect();
         // Positive ext/size clauses can safely narrow the Tantivy query; the
         // normal metadata filter still runs afterwards.
-        let pushdown_filters = content_pushdown(&parsed.filters);
+        let mut pushdown_filters = content_pushdown(&parsed.filters);
+        // Without this, matches outside the path could fill the result window
+        // before the ones inside it are reached.
+        pushdown_filters.path_contains = path_constraints
+            .iter()
+            .filter(|part| part.is_ascii())
+            .cloned()
+            .collect();
 
         // 2. Resolve scopes and filter candidates
         let candidate_indices: Vec<usize> = if !parsed.scopes.is_empty() {
@@ -938,14 +955,18 @@ impl SearchDispatcher {
                 .filter(|&idx| {
                     if let Some(entry) = entries.get(idx) {
                         matches_all_compiled_filters(&compiled_filters, entry)
+                            && entry_matches_path_constraints(entry, &path_constraints)
                     } else {
                         false
                     }
                 })
                 .collect()
-        } else if !parsed.filters.is_empty() {
+        } else if !compiled_filters.is_empty() || !path_constraints.is_empty() {
             (0..entries.len())
-                .filter(|&idx| matches_all_compiled_filters(&compiled_filters, &entries[idx]))
+                .filter(|&idx| {
+                    matches_all_compiled_filters(&compiled_filters, &entries[idx])
+                        && entry_matches_path_constraints(&entries[idx], &path_constraints)
+                })
                 .collect()
         } else {
             (0..entries.len()).collect()
@@ -955,7 +976,7 @@ impl SearchDispatcher {
         // so that field-scoped terms only search their target field. Regex terms
         // (`re:`) never enter the fuzzy/BM25 text tiers.
         let mut fuzzy_terms: Vec<&str> = Vec::new(); // Any, Name, Path → fuzzy (filename + path)
-        let mut bm25_groups: Vec<(FieldKind, &str)> = Vec::new();
+        let mut bm25_groups: Vec<ContentGroup<'_>> = Vec::new();
         let mut regex_patterns: Vec<&str> = Vec::new();
         let has_near = !parsed.proximity.is_empty();
 
@@ -979,26 +1000,70 @@ impl SearchDispatcher {
                 // Terms are sanitized by that rewrite.
                 let expr = format!(
                     "{} near[{}] {}",
-                    parsed.terms[*i].text, distance, parsed.terms[*j].text
+                    proximity_operand(&parsed.terms[*i]),
+                    distance,
+                    proximity_operand(&parsed.terms[*j])
                 );
                 proximity_phrase_strings.push(expr);
             }
             for expr in &proximity_phrase_strings {
-                bm25_groups.push((FieldKind::Any, expr.as_str()));
+                bm25_groups.push(ContentGroup {
+                    kind: FieldKind::Any,
+                    text: expr.as_str(),
+                    phrase: false,
+                });
             }
             for (idx, t) in parsed.terms.iter().enumerate() {
-                if t.is_regex || involved.contains(&idx) {
+                if t.is_regex {
+                    continue;
+                }
+                let phrase = t.phrase || is_hyphenated_identifier(&t.text);
+                if involved.contains(&idx) {
+                    // A quoted or hyphenated term next to near[n] keeps its
+                    // own strict adjacency as well as the proximity pair.
+                    if phrase {
+                        match t.field {
+                            TermField::Any => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Any,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Name => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Name,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Content => bm25_groups.push(ContentGroup {
+                                kind: FieldKind::Content,
+                                text: t.text.as_str(),
+                                phrase: true,
+                            }),
+                            TermField::Path => {}
+                        }
+                    }
                     continue;
                 }
                 match t.field {
                     TermField::Any => {
-                        bm25_groups.push((FieldKind::Any, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Any,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Name => {
-                        bm25_groups.push((FieldKind::Name, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Name,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Content => {
-                        bm25_groups.push((FieldKind::Content, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Content,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Path => {}
                 }
@@ -1008,17 +1073,30 @@ impl SearchDispatcher {
                 if t.is_regex {
                     continue;
                 }
+                let phrase = t.phrase || is_hyphenated_identifier(&t.text);
                 match t.field {
                     TermField::Any => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push((FieldKind::Any, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Any,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Name => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push((FieldKind::Name, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Name,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Content => {
-                        bm25_groups.push((FieldKind::Content, &t.text));
+                        bm25_groups.push(ContentGroup {
+                            kind: FieldKind::Content,
+                            text: t.text.as_str(),
+                            phrase,
+                        });
                     }
                     TermField::Path => {
                         fuzzy_terms.push(&t.text);
@@ -1029,7 +1107,7 @@ impl SearchDispatcher {
         let fuzzy_text = fuzzy_terms.join(" ");
         let bm25_text: String = bm25_groups
             .iter()
-            .map(|(_, text)| *text)
+            .map(|group| group.text)
             .collect::<Vec<_>>()
             .join(" ");
         let search_text = if fuzzy_text.is_empty() {
@@ -1038,6 +1116,46 @@ impl SearchDispatcher {
             fuzzy_text.as_str()
         };
         let search_text_lower = search_text.to_lowercase();
+        // Quoted phrases and hyphenated identifiers require exact token
+        // adjacency. The phrase-aware BM25 content tier enforces that for
+        // content; metadata-only entries (directories, names-only files,
+        // cloud placeholders) and path: terms still need a strict metadata
+        // matcher. Looser content-like tiers (semantic, visual, folded) are
+        // skipped for these queries rather than admitting near matches.
+        let has_phrase_terms = parsed
+            .terms
+            .iter()
+            .any(|term| !term.is_regex && (term.phrase || is_hyphenated_identifier(&term.text)));
+        // `path:` terms are checked on every candidate already, so a hyphen in
+        // one must not switch off the looser tiers for the other terms.
+        let needs_adjacency = |fields: &[TermField]| {
+            parsed.terms.iter().any(|term| {
+                !term.is_regex
+                    && fields.contains(&term.field)
+                    && (term.phrase || is_hyphenated_identifier(&term.text))
+            })
+        };
+        let skip_vector_tiers =
+            needs_adjacency(&[TermField::Any, TermField::Name, TermField::Content]);
+        // Exact `name:` terms stay required groups in the folded tier.
+        let skip_folded_tier = needs_adjacency(&[TermField::Any, TermField::Content]);
+        // Admit metadata-only entries only when every query term can be
+        // checked against metadata. Content terms need the content index, and
+        // proximity/regex operators need their own matchers, so their entries
+        // must not enter through the metadata tier.
+        let metadata_query_terms = if has_phrase_terms
+            && !has_near
+            && regex_patterns.is_empty()
+            && parsed
+                .terms
+                .iter()
+                .filter(|term| !term.is_regex)
+                .all(|term| !matches!(term.field, TermField::Content))
+        {
+            build_strict_metadata_terms(&parsed.terms)
+        } else {
+            Vec::new()
+        };
 
         // Membership checks are free when the candidate list is the whole
         // corpus (the common unfiltered query).
@@ -1049,13 +1167,15 @@ impl SearchDispatcher {
             && unit_store.is_some()
             && !search_text.is_empty()
             && !has_near
+            && !skip_vector_tiers
             && ModelRegistry::global().is_enabled();
         // No encoder means the visual tier never runs; building the id map for it
         // would cost O(corpus) on every text query for nothing.
         let wants_visual = crate::embed::visual::visual_available()
             && visual_store.is_some()
             && !search_text.is_empty()
-            && !has_near;
+            && !has_near
+            && !skip_vector_tiers;
         let (node_to_idx, allowed_node_ids): (HashMap<u64, usize>, Option<HashSet<u64>>) =
             if wants_semantic || wants_visual {
                 let mut map = HashMap::new();
@@ -1124,8 +1244,33 @@ impl SearchDispatcher {
         }
 
         // 3. Tier 1: Fuzzy filename search (< 5ms)
+        // For strict phrase/identifier queries keep metadata-only exact names
+        // and paths (directories, names-only files, path: terms) via a strict
+        // token-sequence matcher, rejecting fuzzy gap matches.
         let mut fuzzy_ranks: HashMap<usize, usize> = HashMap::new();
-        if !fuzzy_text.is_empty() {
+        if !metadata_query_terms.is_empty() {
+            let mut matches: Vec<usize> = candidate_indices
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    entries.get(*idx).is_some_and(|entry| {
+                        entry_matches_strict_metadata(entry, &metadata_query_terms)
+                    })
+                })
+                .collect();
+            // Rank before truncating: files that only match through a parent
+            // folder must not push out a file whose own name matches.
+            matches.sort_by_cached_key(|&idx| {
+                let name = &entries[idx].name;
+                (
+                    !name_matches_strict_metadata(name, &metadata_query_terms),
+                    name.len(),
+                )
+            });
+            for (rank, orig_idx) in matches.into_iter().take(limit * 3).enumerate() {
+                fuzzy_ranks.insert(orig_idx, rank + 1);
+            }
+        } else if !has_phrase_terms && !fuzzy_text.is_empty() {
             let mut fuzzy_searcher = FuzzySearcher::new();
             // Search across candidate entries by index (no clone needed)
             let fuzzy_matches =
@@ -1149,7 +1294,7 @@ impl SearchDispatcher {
         if (!bm25_groups.is_empty() || !regex_patterns.is_empty())
             && let Some(c_index) = content_index
         {
-            let outcome = c_index.search_groups_filtered(
+            let outcome = c_index.search_groups_filtered_query(
                 &bm25_groups,
                 &regex_patterns,
                 limit * 3,
@@ -1184,6 +1329,7 @@ impl SearchDispatcher {
             && model.is_enabled()
             && !search_text.is_empty()
             && !has_near
+            && !skip_vector_tiers
             && semantic_query_usable
             && let Some(store) = unit_store
             && !store.is_empty()
@@ -1227,6 +1373,7 @@ impl SearchDispatcher {
         let mut visual_ranks: HashMap<PathBuf, (usize, f32)> = HashMap::new();
         if !search_text.is_empty()
             && !has_near
+            && !skip_vector_tiers
             && let Some(v_store) = visual_store
             && !v_store.is_empty()
             && let Some(encoder) = crate::embed::visual::active_encoder()
@@ -1442,30 +1589,80 @@ impl SearchDispatcher {
                 }
             }
 
-            // Tier 4: folded trigrams, only when the exact/fuzzy/semantic
-            // tiers left a shortfall. The lower weight keeps these after
-            // exact hits, and raw-text verification has already rejected
-            // broad n-gram noise.
-            if candidates.len() < limit
-                && !search_text.is_empty()
+            // Tier 4: folded trigrams always contribute a small bounded set
+            // of verified look-alike/spelling hits, even when the exact tiers
+            // fill the limit (#281). When the exact tiers leave a shortfall,
+            // folded hits fill the remaining page slots instead of being
+            // capped to the small mixing allowance.
+            //
+            // The folded content query uses only content-bearing terms (Any /
+            // Content), while Name groups stay exact required constraints so a
+            // mixed query cannot match a document that fails either field.
+            // The 0.95 weight places the best folded hits just below the top
+            // exact matches without letting n-gram noise outrank them.
+            // Quoted phrases and hyphenated identifiers require exact
+            // adjacency, so they never enter this tier.
+            let folded_text = bm25_groups
+                .iter()
+                .filter(|group| matches!(group.kind, FieldKind::Any | FieldKind::Content))
+                .map(|group| group.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let folded_required_groups: Vec<ContentGroup<'_>> = bm25_groups
+                .iter()
+                .copied()
+                .filter(|group| group.kind == FieldKind::Name)
+                .collect();
+            let exact_candidates = candidates.len();
+            let folded_limit = if exact_candidates >= limit {
+                folded_mix_limit(limit)
+            } else {
+                limit.saturating_sub(exact_candidates)
+            };
+            if folded_limit > 0
+                && !folded_text.is_empty()
                 && !has_near
+                && !skip_folded_tier
                 && let Some(c_index) = content_index
             {
-                let w_folded = w_bm25 * 0.55;
+                let w_folded = w_bm25 * 0.95;
+                let filling_shortfall = exact_candidates < limit;
+                // In shortfall mode, folded hits often overlap existing exact
+                // candidates (and are skipped). Size the request to cover those
+                // overlaps so newly inserted folded-only rows can still fill
+                // the page.
+                let folded_request = if filling_shortfall {
+                    limit.saturating_mul(3).max(4)
+                } else {
+                    folded_limit.saturating_mul(4).max(4)
+                };
+                let mut accepted = 0usize;
                 for (rank, cm) in c_index
-                    .search_folded_filtered(
-                        search_text,
-                        limit * 3,
+                    .search_folded_filtered_excluding(
+                        &folded_text,
+                        &bm25_groups,
+                        &folded_required_groups,
+                        folded_request,
                         scope_prefix.as_deref(),
                         &pushdown_filters,
                     )
                     .into_iter()
                     .enumerate()
                 {
+                    // A shortfall takes every fetched row: version grouping
+                    // later collapses some, and the page is cut to size after.
+                    if !filling_shortfall && accepted >= folded_limit {
+                        break;
+                    }
                     let Some(orig_idx) = resolve_index(&cm.path) else {
                         continue;
                     };
                     if !candidate_set.contains(orig_idx) {
+                        continue;
+                    }
+                    // Exact content-tier hits (including regex matches) must
+                    // not consume a folded slot or receive extra RRF weight.
+                    if bm25_ranks.contains_key(&cm.path) {
                         continue;
                     }
                     let rrf = w_folded * (1.0 / (60.0 + rank as f64));
@@ -1487,6 +1684,7 @@ impl SearchDispatcher {
                             },
                         );
                     }
+                    accepted += 1;
                 }
             }
         }
@@ -1675,6 +1873,19 @@ fn semantic_only_limit(limit: usize) -> usize {
     (limit / 10).clamp(1, 5)
 }
 
+/// How many verified folded/trigram hits one ranked query may mix in.
+///
+/// The tier now runs on every content query instead of only on a shortfall
+/// (#281), so its share of the result set is bounded. One hit for a 10-result
+/// page, five for the 50-result default; never more than the page itself.
+fn folded_mix_limit(limit: usize) -> usize {
+    if limit == 0 {
+        0
+    } else {
+        (limit / 10).clamp(1, 5).min(limit)
+    }
+}
+
 /// Final score for a fused candidate.
 ///
 /// RRF is normalized to `[0, 1]` before bonuses so scores are comparable
@@ -1750,6 +1961,121 @@ impl CandidateSet {
     }
 }
 
+/// One operand of a `near[n]` proximity expression.
+///
+/// A quoted phrase or hyphenated identifier is emitted as a quoted unit so the
+/// content-index rewrite keeps its tokens adjacent inside the combined slop
+/// phrase: `"alpha beta" near[3] gamma` becomes `"alpha beta gamma"~3` instead
+/// of `alpha "beta gamma"~3`, which would let the two `beta` occurrences differ.
+fn proximity_operand(term: &Term) -> String {
+    if term.phrase || is_hyphenated_identifier(&term.text) {
+        format!("\"{}\"", term.text.trim())
+    } else {
+        term.text.clone()
+    }
+}
+
+/// True when a query token looks like a hyphenated identifier such as
+/// `301-785-402-0` rather than a negated word (`-draft` is lexed separately).
+///
+/// Query sanitization turns `-` into a space, so without this the pieces become
+/// independent AND terms and match unrelated documents. Marking the group as a
+/// phrase keeps the tokens adjacent and in order.
+fn is_hyphenated_identifier(text: &str) -> bool {
+    let mut prev_alnum = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '-' && prev_alnum && chars.peek().is_some_and(|&next| next.is_alphanumeric()) {
+            return true;
+        }
+        prev_alnum = ch.is_alphanumeric();
+    }
+    false
+}
+
+/// One query term checked against an entry's name and path.
+struct StrictMetadataTerm {
+    field: TermField,
+    matcher: MetadataMatcher,
+}
+
+enum MetadataMatcher {
+    /// Quoted phrase or hyphenated identifier: adjacent whole tokens, in order.
+    Sequence(Vec<String>),
+    /// Any other word keeps matching inside longer words.
+    Partial(String),
+}
+
+impl MetadataMatcher {
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Sequence(tokens) => contains_token_sequence(&kensaku_tokens(text), tokens),
+            Self::Partial(word) => path_key(text).contains(word.as_str()),
+        }
+    }
+}
+
+fn kensaku_tokens(text: &str) -> Vec<String> {
+    let mut analyzer = crate::indexer::tokenizer::kensaku_analyzer();
+    let mut stream = analyzer.token_stream(text);
+    let mut tokens = Vec::new();
+    while stream.advance() {
+        tokens.push(stream.token().text.clone());
+    }
+    tokens
+}
+
+fn build_strict_metadata_terms(terms: &[Term]) -> Vec<StrictMetadataTerm> {
+    terms
+        .iter()
+        .filter(|term| !term.is_regex)
+        .filter_map(|term| {
+            let tokens = kensaku_tokens(&term.text);
+            if tokens.is_empty() {
+                return None;
+            }
+            // `path:` is always a substring test, quoted or not.
+            let strict = term.phrase || is_hyphenated_identifier(&term.text);
+            let matcher = if strict && term.field != TermField::Path {
+                MetadataMatcher::Sequence(tokens)
+            } else {
+                MetadataMatcher::Partial(path_key(&term.text))
+            };
+            Some(StrictMetadataTerm {
+                field: term.field.clone(),
+                matcher,
+            })
+        })
+        .collect()
+}
+
+fn contains_token_sequence(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Whether an entry's name or path satisfies every query term. Content matches
+/// are handled by BM25.
+fn entry_matches_strict_metadata(entry: &FileEntry, terms: &[StrictMetadataTerm]) -> bool {
+    let path = entry.path.to_string_lossy();
+    terms.iter().all(|term| match term.field {
+        TermField::Content => false,
+        TermField::Name => term.matcher.matches(&entry.name),
+        TermField::Any => term.matcher.matches(&entry.name) || term.matcher.matches(&path),
+        TermField::Path => term.matcher.matches(&path),
+    })
+}
+
+/// Whether the file name alone satisfies every term that may match a name.
+fn name_matches_strict_metadata(name: &str, terms: &[StrictMetadataTerm]) -> bool {
+    terms
+        .iter()
+        .all(|term| term.field == TermField::Path || term.matcher.matches(name))
+}
+
 /// True when the query can use the directory trie (`in:` or a leading
 /// directory-like token). Other queries skip the path-index build entirely.
 fn query_needs_trie(query: &str) -> bool {
@@ -1776,7 +2102,7 @@ fn exhaustive_results(
     metadata: &MetadataStore,
     candidate_set: &CandidateSet,
     candidate_indices: &[usize],
-    groups: &[(FieldKind, &str)],
+    groups: &[ContentGroup<'_>],
     regex_patterns: &[&str],
     cap: usize,
     hints: &mut Vec<String>,
@@ -1813,7 +2139,7 @@ fn exhaustive_results(
             }
         }
     } else if let Some(c_index) = content_index {
-        let outcome = c_index.search_groups_with_regex(groups, regex_patterns, cap, None);
+        let outcome = c_index.search_groups_with_regex_query(groups, regex_patterns, cap, None);
         hints.extend(outcome.hints);
         for cm in outcome.matches {
             if !after_keyset(&cm.path) {
@@ -1880,6 +2206,25 @@ fn content_pushdown(filters: &[Filter]) -> ContentFilters {
     pushdown
 }
 
+/// Case-insensitive form of a path. Windows accepts both separators, so a
+/// typed `path:src/lib` has to match `src\lib` there.
+fn path_key(path: &str) -> String {
+    let lower = path.to_lowercase();
+    if cfg!(windows) {
+        lower.replace('\\', "/")
+    } else {
+        lower
+    }
+}
+
+fn entry_matches_path_constraints(entry: &FileEntry, constraints: &[String]) -> bool {
+    if constraints.is_empty() {
+        return true;
+    }
+    let path = path_key(&entry.path.to_string_lossy());
+    constraints.iter().all(|c| path.contains(c.as_str()))
+}
+
 fn matches_all_compiled_filters(filters: &[CompiledFilter], entry: &FileEntry) -> bool {
     for f in filters {
         if !f.matches(entry) {
@@ -1900,6 +2245,7 @@ enum CompiledFilter {
     Lang(String),
     Name(String),
     Path(String),
+    PathText(String),
     Not(Box<CompiledFilter>),
 }
 
@@ -1914,7 +2260,11 @@ impl CompiledFilter {
             Filter::Lang(l) => CompiledFilter::Lang(l.to_lowercase()),
             Filter::Name(n) => CompiledFilter::Name(n.to_lowercase()),
             Filter::Path(p) => CompiledFilter::Path(p.to_lowercase()),
-            Filter::Not(inner) => CompiledFilter::Not(Box::new(CompiledFilter::from(inner))),
+            // `-/node_modules` excludes that text anywhere in the path.
+            Filter::Not(inner) => CompiledFilter::Not(Box::new(match &**inner {
+                Filter::Path(text) => CompiledFilter::PathText(text.to_lowercase()),
+                other => CompiledFilter::from(other),
+            })),
         }
     }
 
@@ -1933,7 +2283,15 @@ impl CompiledFilter {
             // Both needles are already lowercased when compiled, and these
             // run once per file in the corpus, so match without allocating.
             CompiledFilter::Name(name) => contains_ignore_case(&entry.name, name),
-            CompiledFilter::Path(path_substr) => {
+            // An absolute folder means that folder, not every path containing
+            // its text: `/a/docs` must not match `/a/docs-old`.
+            CompiledFilter::Path(folder) if std::path::Path::new(folder).is_absolute() => {
+                let folder = path_key(folder);
+                path_key(&entry.path.to_string_lossy())
+                    .strip_prefix(folder.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }
+            CompiledFilter::Path(path_substr) | CompiledFilter::PathText(path_substr) => {
                 contains_ignore_case(&entry.path.to_string_lossy(), path_substr)
             }
             CompiledFilter::Not(inner) => !inner.matches(entry),
@@ -2429,7 +2787,7 @@ mod tests {
     }
 
     #[test]
-    fn folded_content_runs_only_after_exact_shortfall() {
+    fn folded_content_runs_on_shortfall_and_mixes_with_exact_hits() {
         let temp = temp_index("folded-search");
         let index = temp.index.as_ref().unwrap();
         let path = "/tmp/kensaku/folded/donuts.txt";
@@ -2444,10 +2802,45 @@ mod tests {
                 Some("txt"),
             )
             .expect("add document");
-        index.commit().unwrap();
+
+        // #281: exact-term files fill the page, while the one-letter spelling
+        // variant must still be mixed into the results.
+        let variant_path = "/tmp/kensaku/folded/enrolment.pdf";
+        let variant_name = "enrolment.pdf";
+        index
+            .add_or_update(
+                Path::new(variant_path),
+                variant_name,
+                "Confirmation of Enrolment\nThis confirms your enrolment in the programme.",
+                0,
+                0,
+                Some("pdf"),
+            )
+            .expect("add variant document");
 
         let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
         db.upsert(&entry(1, path, name)).unwrap();
+        for i in 0..30 {
+            let distractor_path = format!("/tmp/kensaku/folded/records-{i:02}.txt");
+            let distractor_name = format!("records-{i:02}.txt");
+            let content = format!(
+                "confirmation of enrollment record {i}: enrollment confirmation of the record"
+            );
+            index
+                .add_or_update(
+                    Path::new(&distractor_path),
+                    &distractor_name,
+                    &content,
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add exact distractor");
+            db.upsert(&entry(i as u64 + 2, &distractor_path, &distractor_name))
+                .unwrap();
+        }
+        db.upsert(&entry(100, variant_path, variant_name)).unwrap();
+        index.commit().unwrap();
         let metadata = MetadataStore::with_db(db);
 
         let folded = SearchDispatcher::search_response_fast(
@@ -2463,7 +2856,32 @@ mod tests {
         assert_eq!(folded.results[0].path, path);
         assert_eq!(folded.results[0].match_type, MatchType::ContentFolded);
 
-        // Exact hits fill the limit, so the folded tier must not run/append.
+        let mixed = SearchDispatcher::search_response_fast(
+            "confirmation of enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            5,
+            0,
+        );
+        assert_eq!(
+            mixed.results.len(),
+            5,
+            "exact hits should fill the rest of the page"
+        );
+        let variant_rank = mixed
+            .results
+            .iter()
+            .position(|result| result.path == variant_path)
+            .expect("spelling variant must be mixed into a full result page");
+        assert_eq!(
+            mixed.results[variant_rank].match_type,
+            MatchType::ContentFolded
+        );
+
+        // An exact query must still produce only the exact match, not the same
+        // document counted again through the folded tier.
         let exact = SearchDispatcher::search_response_fast(
             "donutsmp",
             &metadata,
@@ -2475,6 +2893,855 @@ mod tests {
         );
         assert_eq!(exact.results.len(), 1);
         assert_eq!(exact.results[0].match_type, MatchType::Content);
+    }
+
+    #[test]
+    fn folded_content_fills_page_when_exact_tier_is_empty() {
+        let temp = temp_index("folded-shortfall");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        for i in 0..3 {
+            let path = format!("/tmp/kensaku/folded-shortfall/records-{i:02}.txt");
+            let name = format!("records-{i:02}.txt");
+            index
+                .add_or_update(
+                    Path::new(&path),
+                    &name,
+                    "Confirmation of Enrolment\nThis confirms your enrolment.",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add variant");
+            db.upsert(&entry(i as u64 + 1, &path, &name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(
+            response.results.len(),
+            3,
+            "shortfall pages must be filled by folded variants"
+        );
+        assert!(
+            response
+                .results
+                .iter()
+                .all(|result| result.match_type == MatchType::ContentFolded)
+        );
+    }
+
+    #[test]
+    fn folded_shortfall_inserts_new_rows_when_existing_candidates_update() {
+        let temp = temp_index("folded-shortfall-existing");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let fuzzy_path = "/tmp/kensaku/folded-shortfall-existing/donutsmp.txt";
+        let new_path = "/tmp/kensaku/folded-shortfall-existing/notes.txt";
+        for (id, path, name) in [(1, fuzzy_path, "donutsmp.txt"), (2, new_path, "notes.txt")] {
+            index
+                .add_or_update(
+                    Path::new(path),
+                    name,
+                    "Visit donutsmp.net for details",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .expect("add folded fixture");
+            db.upsert(&entry(id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "nutsmp",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            2,
+            0,
+        );
+        let mut paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![fuzzy_path, new_path],
+            "a folded update to an existing candidate must not consume a shortfall slot"
+        );
+    }
+
+    #[test]
+    fn folded_content_respects_filters_name_constraints_and_regex_exclusion() {
+        // Metadata filters apply before a folded slot is consumed.
+        let temp = temp_index("folded-filter");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let txt_path = "/tmp/kensaku/folded-filter/a.txt";
+        let pdf_path = "/tmp/kensaku/folded-filter/b.pdf";
+        index
+            .add_or_update(
+                Path::new(txt_path),
+                "a.txt",
+                "Visit donutsmp.net for details",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(pdf_path),
+                "b.pdf",
+                "Visit donutsmp.net for details",
+                0,
+                0,
+                Some("pdf"),
+            )
+            .unwrap();
+        let mut txt_entry = entry(1, txt_path, "a.txt");
+        txt_entry.extension = Some("txt");
+        db.upsert(&txt_entry).unwrap();
+        let mut pdf_entry = entry(2, pdf_path, "b.pdf");
+        pdf_entry.extension = Some("pdf");
+        db.upsert(&pdf_entry).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let filtered = SearchDispatcher::search_response_fast(
+            "type:pdf content:nutsmp",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            1,
+            0,
+        );
+        let paths: Vec<&str> = filtered
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![pdf_path],
+            "a filtered folded hit must not consume the only slot"
+        );
+
+        // Mixed-field queries keep both the content variant and filename
+        // constraint.
+        let temp = temp_index("folded-mixed");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let wanted = "/tmp/kensaku/folded-mixed/records-01.txt";
+        let wrong_name = "/tmp/kensaku/folded-mixed/notes.txt";
+        index
+            .add_or_update(
+                Path::new(wanted),
+                "records-01.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(wrong_name),
+                "notes.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, wanted, "records-01.txt")).unwrap();
+        db.upsert(&entry(2, wrong_name, "notes.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let mixed = SearchDispatcher::search_response_fast(
+            "name:records content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = mixed
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![wanted],
+            "folded content must not bypass the exact filename constraint"
+        );
+
+        // A document already matched by the regex exact tier must not get a
+        // second folded contribution.
+        let temp = temp_index("folded-regex");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let exact = "/tmp/kensaku/folded-regex/enrolment.txt";
+        index
+            .add_or_update(
+                Path::new(exact),
+                "enrolment.txt",
+                "Confirmation of Enrolment",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, exact, "enrolment.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let regex = SearchDispatcher::search_response_fast(
+            "content:enrollment re:\"[Ee]nrolment\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(regex.results.len(), 1);
+        assert_eq!(
+            regex.results[0].match_type,
+            MatchType::Content,
+            "regex exact hits must not also receive folded RRF weight"
+        );
+    }
+
+    #[test]
+    fn folded_exclusion_preserves_exact_phrase_membership() {
+        let temp = temp_index("folded-phrase-exclusion");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let helper = "/tmp/kensaku/folded-phrase-exclusion/helper.txt";
+        let exact = "/tmp/kensaku/folded-phrase-exclusion/exact.txt";
+        index
+            .add_or_update(
+                Path::new(helper),
+                "helper.txt",
+                "main helper rs\nmain.r5",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        index
+            .add_or_update(
+                Path::new(exact),
+                "exact.txt",
+                "fn main.rs {}",
+                0,
+                0,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, helper, "helper.txt")).unwrap();
+        db.upsert(&entry(2, exact, "exact.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "content:main.rs",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let types: Vec<(&str, MatchType)> = response
+            .results
+            .iter()
+            .map(|result| (result.path.as_str(), result.match_type.clone()))
+            .collect();
+        assert!(
+            types.contains(&(exact, MatchType::Content)),
+            "exact phrase hit missing: {types:?}"
+        );
+        assert!(
+            types.contains(&(helper, MatchType::ContentFolded)),
+            "folded hit must not be excluded by token-only membership: {types:?}"
+        );
+    }
+
+    #[test]
+    fn folded_content_respects_path_terms() {
+        let temp = temp_index("folded-path");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let inside = "/tmp/kensaku/folded-path/projects/a.txt";
+        let outside = "/tmp/kensaku/folded-path/other/b.txt";
+        for (id, path, name) in [(1, inside, "a.txt"), (2, outside, "b.txt")] {
+            index
+                .add_or_update(
+                    Path::new(path),
+                    name,
+                    "Confirmation of Enrolment",
+                    0,
+                    0,
+                    Some("txt"),
+                )
+                .unwrap();
+            db.upsert(&entry(id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "path:Projects content:enrollment",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let folded: Vec<&str> = response
+            .results
+            .iter()
+            .filter(|result| result.match_type == MatchType::ContentFolded)
+            .map(|result| result.path.as_str())
+            .collect();
+        assert!(!folded.contains(&outside), "{folded:?}");
+        assert!(response.results.iter().any(|result| result.path == inside));
+    }
+
+    #[test]
+    fn path_and_name_constraints_keep_partial_paths_and_spelling_matches() {
+        let temp = temp_index("constraint-tiers");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let report = "/tmp/kensaku/client/2026/report.pdf";
+        db.upsert(&entry(1, report, "report.pdf")).unwrap();
+        let inside = "/tmp/kensaku/my-project/records.txt";
+        let mut docs = vec![(2, inside.to_string(), "records.txt".to_string())];
+        for i in 0..40 {
+            let name = format!("o{i:02}.txt");
+            docs.push((10 + i, format!("/tmp/kensaku/other/{name}"), name));
+        }
+        for (id, path, name) in &docs {
+            // Shorter documents outside the folder rank first.
+            let text = if path == inside {
+                format!("Enrolment {}", "filler words here ".repeat(40))
+            } else {
+                "Enrolment".to_string()
+            };
+            index
+                .add_or_update(Path::new(path), name, &text, 0, 0, Some("txt"))
+                .unwrap();
+            db.upsert(&entry(*id, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+        let search = |query: &str| -> Vec<String> {
+            SearchDispatcher::search_response_fast(query, &metadata, &temp.index, None, false, 1, 0)
+                .results
+                .into_iter()
+                .map(|result| result.path)
+                .collect()
+        };
+
+        assert_eq!(search("path:\"client/202\""), vec![report]);
+        assert_eq!(search("path:My-Project content:enrollment"), vec![inside]);
+        assert_eq!(search("name:\"records\" content:enrollment"), vec![inside]);
+    }
+
+    #[test]
+    fn quoted_phrase_requires_adjacent_ordered_tokens() {
+        let temp = temp_index("quoted-phrase");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/phrase/match.txt",
+                "match.txt",
+                "Engine test data sheet and preservation tag approved",
+            ),
+            (
+                "/tmp/kensaku/phrase/reordered.txt",
+                "reordered.txt",
+                "preservation tag and engine test data sheet approved",
+            ),
+            (
+                "/tmp/kensaku/phrase/scattered.txt",
+                "scattered.txt",
+                "Engine test data sheet; unrelated notes; preservation tag",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .expect("add phrase fixture");
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"Engine test data sheet and preservation tag\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/tmp/kensaku/phrase/match.txt"]);
+        assert_eq!(response.results[0].match_type, MatchType::Content);
+    }
+
+    #[test]
+    fn hyphenated_part_numbers_match_as_one_identifier() {
+        let temp = temp_index("part-number");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/parts/part-a.txt",
+                "part-a.txt",
+                "Approved part 301-785-402-0 for service.",
+            ),
+            (
+                "/tmp/kensaku/parts/part-b.txt",
+                "part-b.txt",
+                "301 is length; 785 is width; 402 is model; 0 is revision.",
+            ),
+            (
+                "/tmp/kensaku/parts/part-c.txt",
+                "part-c.txt",
+                "Approved part 301-785-402-8 for service.",
+            ),
+            (
+                "/tmp/kensaku/parts/301-785-402-00.txt",
+                "301-785-402-00.txt",
+                "Unrelated filename-only near match.",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .expect("add part fixture");
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        for query in ["301-785-402-0", "\"301-785-402-0\""] {
+            let response = SearchDispatcher::search_response_fast(
+                query,
+                &metadata,
+                &temp.index,
+                None,
+                false,
+                10,
+                0,
+            );
+            let paths: Vec<&str> = response
+                .results
+                .iter()
+                .map(|result| result.path.as_str())
+                .collect();
+            assert_eq!(
+                paths,
+                vec!["/tmp/kensaku/parts/part-a.txt"],
+                "query {query} must only match the complete identifier"
+            );
+            assert_eq!(response.results[0].match_type, MatchType::Content);
+        }
+
+        let quoted = SearchDispatcher::search_response_fast(
+            "\"301-785-402-8\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(quoted.results.len(), 1);
+        assert_eq!(quoted.results[0].path, "/tmp/kensaku/parts/part-c.txt");
+        assert_eq!(quoted.results[0].match_type, MatchType::Content);
+
+        // An absent part number must not surface documents containing its
+        // numeric segments separately through the fuzzy/folded tier.
+        let absent = SearchDispatcher::search_response_fast(
+            "\"301-785-402-9\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(absent.results.is_empty());
+    }
+
+    #[test]
+    fn strict_phrase_queries_do_not_leak_other_tiers() {
+        use crate::embed::{ModelRegistry, Unit, UnitStore};
+        use crate::indexer::metadata_db::MetadataDb;
+
+        let temp = temp_index("phrase-tiers");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/phrase-tiers/alpha beta.txt",
+                "alpha beta.txt",
+                "unrelated body",
+            ),
+            (
+                "/tmp/kensaku/phrase-tiers/alpha unrelated beta.txt",
+                "alpha unrelated beta.txt",
+                "unrelated body",
+            ),
+            (
+                "/tmp/kensaku/phrase-tiers/semantic.txt",
+                "semantic.txt",
+                "unrelated body",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            // Only the adjacent filename and (not the semantic-only fixture)
+            // are added to the lexical index.
+            if i != 2 {
+                index
+                    .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                    .expect("add phrase tier fixture");
+            }
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let model = ModelRegistry::global();
+        let query_vec = model.embed_to_i8("alpha beta");
+        let mut units = UnitStore::new(model.dim);
+        units.add_unit(
+            Unit {
+                id: 0,
+                node_id: 3,
+                byte_start: 0,
+                byte_end: 5,
+                model_id: model.model_id,
+            },
+            &query_vec,
+        );
+
+        let response = SearchDispatcher::search_response(
+            "\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            Some(&units),
+            true,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/tmp/kensaku/phrase-tiers/alpha beta.txt"],
+            "strict phrase must not leak fuzzy filename or semantic-only hits"
+        );
+        assert!(
+            matches!(
+                response.results[0].match_type,
+                MatchType::Content | MatchType::Both
+            ),
+            "unexpected match type: {:?}",
+            response.results[0].match_type
+        );
+    }
+
+    #[test]
+    fn strict_metadata_matches_cover_names_only_entries_and_paths() {
+        let temp = temp_index("strict-metadata");
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let exact_part = "/tmp/kensaku/meta/301-785-402-0.txt";
+        let near_part = "/tmp/kensaku/meta/301-785-402-00.txt";
+        let dir_path = "/tmp/kensaku/meta/project-notes";
+        let phrase_exact = "/tmp/kensaku/meta/alpha beta.txt";
+        let phrase_near = "/tmp/kensaku/meta/alpha unrelated beta.txt";
+        let nested_path = "/tmp/kensaku/meta/repo/src-tauri/lib.rs";
+        db.upsert(&entry(1, exact_part, "301-785-402-0.txt"))
+            .unwrap();
+        db.upsert(&entry(2, near_part, "301-785-402-00.txt"))
+            .unwrap();
+        let mut dir_entry = entry(3, dir_path, "project-notes");
+        dir_entry.is_dir = true;
+        db.upsert(&dir_entry).unwrap();
+        db.upsert(&entry(4, phrase_exact, "alpha beta.txt"))
+            .unwrap();
+        db.upsert(&entry(5, phrase_near, "alpha unrelated beta.txt"))
+            .unwrap();
+        db.upsert(&entry(6, nested_path, "lib.rs")).unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let part = SearchDispatcher::search_response_fast(
+            "301-785-402-0",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = part.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![exact_part]);
+
+        let folder = SearchDispatcher::search_response_fast(
+            "project-notes",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert_eq!(folder.results.len(), 1);
+        assert_eq!(folder.results[0].path, dir_path);
+
+        let phrase = SearchDispatcher::search_response_fast(
+            "\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = phrase.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![phrase_exact]);
+
+        let path_term = SearchDispatcher::search_response_fast(
+            "path:src-tauri",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = path_term.results.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec![nested_path]);
+
+        // The metadata tier must not admit entries it cannot fully evaluate:
+        // content-only phrases need the content index, proximity needs the
+        // distance matcher, and every query term must be checked.
+        let content_phrase = SearchDispatcher::search_response_fast(
+            "content:\"alpha beta\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            content_phrase.results.is_empty(),
+            "content-only phrase admitted metadata-only entries: {:?}",
+            content_phrase.results
+        );
+
+        let near_phrase = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            near_phrase.results.is_empty(),
+            "near[] phrase admitted metadata-only entries: {:?}",
+            near_phrase.results
+        );
+
+        let phrase_plus_missing_term = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" missing",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            phrase_plus_missing_term.results.is_empty(),
+            "phrase with missing term admitted metadata-only entries: {:?}",
+            phrase_plus_missing_term.results
+        );
+    }
+
+    #[test]
+    fn quoted_phrase_next_to_near_keeps_adjacency() {
+        let temp = temp_index("near-phrase");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-phrase/good.txt",
+                "good.txt",
+                "alpha beta x gamma",
+            ),
+            (
+                "/tmp/kensaku/near-phrase/reordered.txt",
+                "reordered.txt",
+                "alpha unrelated beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-phrase/far.txt",
+                "far.txt",
+                "alpha beta one two three four gamma",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            db.upsert(&entry(i as u64 + 1, path, name)).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let paths: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/tmp/kensaku/near-phrase/good.txt"]);
+    }
+
+    #[test]
+    fn strict_names_outrank_folder_matches_and_plain_words_stay_partial() {
+        let temp = temp_index("strict-ranking");
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        for i in 0..40 {
+            let name = format!("f{i:02}.txt");
+            let path = format!("/tmp/kensaku/archive/project-notes/{name}");
+            db.upsert(&entry(i + 1, &path, &name)).unwrap();
+        }
+        let named = "/tmp/kensaku/new/project-notes.txt";
+        let readme = "/tmp/kensaku/new/project-notes-readme.txt";
+        db.upsert(&entry(100, named, "project-notes.txt")).unwrap();
+        db.upsert(&entry(101, readme, "project-notes-readme.txt"))
+            .unwrap();
+        let metadata = MetadataStore::with_db(db);
+        let search = |query: &str| -> Vec<String> {
+            SearchDispatcher::search_response_fast(
+                query,
+                &metadata,
+                &temp.index,
+                None,
+                false,
+                10,
+                0,
+            )
+            .results
+            .into_iter()
+            .map(|result| result.path)
+            .collect()
+        };
+
+        let paths = search("project-notes");
+        assert!(paths.iter().any(|path| path == named), "{paths:?}");
+        assert_eq!(search("project-notes read"), vec![readme]);
+    }
+
+    #[test]
+    fn absolute_folder_filter_stops_at_the_folder_name() {
+        let root = if cfg!(windows) { "C:/a" } else { "/a" };
+        let filter = CompiledFilter::from(&Filter::Path(format!("{root}/docs")));
+        let matches = |path: &str| filter.matches(&entry(1, &format!("{root}/{path}"), "x.txt"));
+        assert!(matches("docs/x.txt"));
+        assert!(!matches("docs-old/x.txt"));
+
+        let exclude = CompiledFilter::from(&Filter::Not(Box::new(Filter::Path(
+            "/node_modules".to_string(),
+        ))));
+        let nested = format!("{root}/project/node_modules/index.js");
+        assert!(!exclude.matches(&entry(1, &nested, "index.js")));
+        assert!(exclude.matches(&entry(1, &format!("{root}/project/index.js"), "index.js")));
+    }
+
+    #[test]
+    fn path_terms_accept_either_separator_on_windows() {
+        let file = entry(1, r"C:\Work\Src\lib.rs", "lib.rs");
+        let matches = |term: &str| entry_matches_path_constraints(&file, &[path_key(term)]);
+        assert!(matches(r"work\src"));
+        assert_eq!(matches("work/src"), cfg!(windows));
+    }
+
+    #[test]
+    fn folded_content_does_not_leak_into_name_scoped_queries() {
+        let temp = temp_index("folded-name-scope");
+        let index = temp.index.as_ref().unwrap();
+        let path = "/tmp/kensaku/folded/bar.txt";
+        let name = "bar.txt";
+        index
+            .add_or_update(Path::new(path), name, "unique body term", 0, 0, Some("txt"))
+            .expect("add document");
+        index.commit().unwrap();
+
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        db.upsert(&entry(1, path, name)).unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "name:unique",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        assert!(
+            response.results.is_empty(),
+            "folded content hits must not bypass a filename-only scope"
+        );
     }
 
     #[test]
@@ -2508,7 +3775,11 @@ mod tests {
             &metadata,
             &candidate_set,
             &candidate_indices,
-            &[(FieldKind::Content, "needle")],
+            &[ContentGroup {
+                kind: FieldKind::Content,
+                text: "needle",
+                phrase: false,
+            }],
             &[],
             EXHAUSTIVE_LIMIT,
             &mut hints,

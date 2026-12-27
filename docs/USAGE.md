@@ -83,7 +83,7 @@ Everything is optional. Filters never replace the text; they narrow the set.
 | `content:timeout` | match file contents only |
 | `re:"fn \\w+"` | regular expression over content + filename |
 | `-node_modules` | exclude term or folder |
-| `"exact phrase"` | phrase |
+| `"exact phrase"` | adjacent, in-order phrase |
 | `mouse near[5] button` | terms within 5 words |
 | `mode:exhaustive` | return every match, path-sorted (no ranked tiers) |
 
@@ -98,6 +98,12 @@ name:Cargo content:workspace
 -node_modules docker error
 re:"TODO|FIXME" ext:rs
 ```
+
+Hyphenated identifiers such as `301-785-402-0` are matched as one adjacent,
+in-order sequence of parts, so a document containing those parts elsewhere or
+with a different trailing part does not match. The hyphen is a token boundary
+like whitespace. Quoted phrases require the words to appear adjacently and in
+order.
 
 ### Plain language
 
@@ -159,9 +165,10 @@ background 50 at a time, and `/dupes` shows the same screenshot bursts.
 ### How ranking works
 
 Three tiers run in parallel — fuzzy filename, BM25 content, and static-vector
-semantic — then fuse with reciprocal rank fusion. When exact tiers leave a
-shortfall, a folded/trigram fallback catches look-alikes and OCR misreads
-(`ContentFolded`). On top of that: exact/prefix
+semantic — then fuse with reciprocal rank fusion. The folded/trigram tier also
+mixes in a small bounded number of verified look-alikes and spelling variants
+(`ContentFolded`), even when exact results fill the page, so `enrollment` still
+finds a document that says `Enrolment`. On top of that: exact/prefix
 name bonuses, smooth recency, frecency from files you open, and a bounded depth
 penalty. Semantic-only hits below a cosine floor are dropped, so a keyword query
 doesn't return vaguely related documents.

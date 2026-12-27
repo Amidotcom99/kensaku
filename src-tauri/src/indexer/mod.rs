@@ -280,6 +280,23 @@ fn start_phash_backfill(
 
 /// Releases the crawl gate and resets the visible status if the crawl panics.
 ///
+/// Marks a query as running until dropped, so an early return or a panic
+/// cannot leave background work waiting forever.
+pub struct QueryInFlight(Arc<AtomicBool>);
+
+impl QueryInFlight {
+    pub fn begin(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for QueryInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A panic anywhere in a crawl (an extractor, a rayon scope, an embedding
 /// call) used to leave the gate set for the rest of the process lifetime:
 /// every later crawl and rebuild returned immediately, the index never
@@ -672,6 +689,21 @@ impl IndexerManager {
         }
     }
 
+    /// Runs extraction on its own pool, never the global one.
+    ///
+    /// Extraction workers sleep while a query is in flight or indexing is
+    /// paused, and the query's parallel scans run on the global pool. Sharing
+    /// it let sleeping workers starve the very query they were waiting for,
+    /// freezing search and indexing for good (#206).
+    fn run_extraction<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads())
+            .thread_name(|i| format!("kensaku-extract-{i}"))
+            .build()
+            .expect("start extraction threads");
+        pool.install(work)
+    }
+
     /// Holds extraction while the user is searching.
     ///
     /// A crawl uses every core it can, and a search that arrives mid-crawl
@@ -679,8 +711,7 @@ impl IndexerManager {
     /// felt worst exactly when it was doing the most work. The phash backfill
     /// already yields this way; the extraction pool did not.
     ///
-    /// Polling rather than blocking on a condition variable: a flag left set
-    /// by a panic in the query path costs a slower crawl, never a hung one.
+    /// [`QueryInFlight`] clears the flag even if the query panics.
     fn yield_to_queries(query_in_flight: &Arc<AtomicBool>) {
         if !query_in_flight.load(Ordering::Relaxed) {
             return;
@@ -1103,7 +1134,7 @@ impl IndexerManager {
             let image_db = metadata.read().db();
             let db_handle = metadata.read().db();
             let thumbs_dir = KensakuConfig::config_dir().join("thumbs");
-            // The producer task runs on the rayon pool and must own its handles;
+            // The producer runs on its own thread and must own its handles;
             // the consumer (this thread) keeps using the originals.
             let producer_status = Arc::clone(&status);
             let producer_app = Arc::clone(&app_handle);
@@ -1121,103 +1152,110 @@ impl IndexerManager {
             // That is the headless-daemon stall: phase "extracting" at 0/N,
             // zero CPU, forever. A plain scoped thread keeps one thread for
             // the producer and one for the consumer regardless of pool size;
-            // the parallel extraction inside still uses the global pool.
+            // the parallel extraction inside uses its own pool.
             std::thread::scope(|scope| {
                 use rayon::prelude::*;
 
                 scope.spawn(move || {
-                    to_extract.par_iter().for_each_with(tx, |tx, job| {
-                        if producer_cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        Self::wait_while_paused(&producer_config, &producer_status, &producer_app);
-                        // Search comes first: a user waiting on results must not
-                        // queue behind a background scan.
-                        Self::yield_to_queries(&producer_query_flag);
-                        Self::pace_on_battery(&producer_config, &battery_state, &pace_gate);
-
-                        // Image dimensions come from the file header, which is
-                        // cheap. Perceptual hashing needs a full decode; doing
-                        // it here would serialize the whole crawl behind a
-                        // handful of decode slots and starve OCR. The hash is
-                        // filled in later by the background backfill.
-                        if job.is_image
-                            && let Some((width, height)) =
-                                crate::indexer::extract::image::dimensions(&job.path)
-                            && let Some(db) = image_db.as_ref()
-                        {
-                            let _ = db.set_image_dimensions(&job.path, width, height);
-                        }
-
-                        // The configured text cap (`content_max_text_bytes`),
-                        // not a fixed 1 MB: a hard-coded limit here made the
-                        // "deep" content setting unable to go past 1 MB.
-                        let (content, retry) = read_text_content_checked(
-                            &job.path,
-                            crate::indexer::extract::content_max_text_bytes() as u64,
-                        );
-                        let image_sig = job.is_image.then(|| {
-                            content
-                                .as_deref()
-                                .map(crate::indexer::burst::line_signature)
-                                .unwrap_or_default()
-                        });
-                        let image_phash = if job.is_image {
-                            crate::indexer::extract::image::phash64_reusing_fresh_thumbnail(
-                                &job.path,
-                                &thumbs_dir,
-                            )
-                        } else {
-                            None
-                        };
-
-                        // Embed here, in parallel with extraction and lexical
-                        // indexing. The vectors travel with the text so the
-                        // semantic tier never has to touch the file again.
-                        let (units, content_hash) = match (model.as_ref(), content.as_deref()) {
-                            (Some(model), Some(text)) if !text.trim().is_empty() => {
-                                let chunks = chunk_text(text, job.size as usize);
-                                let vectors: Vec<(usize, usize, Vec<i8>)> = chunks
-                                    .into_par_iter()
-                                    .map(|(start, end, chunk)| {
-                                        (start, end, model.embed_to_i8(&chunk))
-                                    })
-                                    .collect();
-                                (vectors, Some(format!("{:x}", fnv_hash(text))))
+                    let extract = || {
+                        to_extract.par_iter().for_each_with(tx, |tx, job| {
+                            if producer_cancel.load(Ordering::Relaxed) {
+                                return;
                             }
-                            _ => (Vec::new(), None),
-                        };
+                            Self::wait_while_paused(
+                                &producer_config,
+                                &producer_status,
+                                &producer_app,
+                            );
+                            // Search comes first: a user waiting on results must not
+                            // queue behind a background scan.
+                            Self::yield_to_queries(&producer_query_flag);
+                            Self::pace_on_battery(&producer_config, &battery_state, &pace_gate);
 
-                        let done = extract_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        // Report the first completion too: with fewer than five
-                        // files the old condition kept the UI and the daemon
-                        // `health` RPC at "0/N" until the whole batch finished,
-                        // which reads as a stall even when extraction is fine.
-                        if done == 1 || done.is_multiple_of(5) || done == extract_total {
-                            let mut st = producer_status.write();
-                            st.extract_done = done;
-                            st.current_status =
-                                format!("Extracting text… {}/{} files", done, extract_total);
-                            Self::emit_status(&producer_app, &st);
-                        }
+                            // Image dimensions come from the file header, which is
+                            // cheap. Perceptual hashing needs a full decode; doing
+                            // it here would serialize the whole crawl behind a
+                            // handful of decode slots and starve OCR. The hash is
+                            // filled in later by the background backfill.
+                            if job.is_image
+                                && let Some((width, height)) =
+                                    crate::indexer::extract::image::dimensions(&job.path)
+                                && let Some(db) = image_db.as_ref()
+                            {
+                                let _ = db.set_image_dimensions(&job.path, width, height);
+                            }
 
-                        // Consumer may be gone only if the crawl is shutting
-                        // down; dropping the work is safe in that case.
-                        let _ = tx.send(ExtractedWork {
-                            node_id: job.node_id,
-                            path: job.path.clone(),
-                            name: job.name.clone(),
-                            modified: job.modified,
-                            size: job.size,
-                            content,
-                            units,
-                            content_hash,
-                            image_sig,
-                            image_phash,
-                            phash_needs_refresh: job.phash_needs_refresh,
-                            retry,
-                        });
-                    });
+                            // The configured text cap (`content_max_text_bytes`),
+                            // not a fixed 1 MB: a hard-coded limit here made the
+                            // "deep" content setting unable to go past 1 MB.
+                            let (content, retry) = read_text_content_checked(
+                                &job.path,
+                                crate::indexer::extract::content_max_text_bytes() as u64,
+                            );
+                            let image_sig = job.is_image.then(|| {
+                                content
+                                    .as_deref()
+                                    .map(crate::indexer::burst::line_signature)
+                                    .unwrap_or_default()
+                            });
+                            let image_phash = if job.is_image {
+                                crate::indexer::extract::image::phash64_reusing_fresh_thumbnail(
+                                    &job.path,
+                                    &thumbs_dir,
+                                )
+                            } else {
+                                None
+                            };
+
+                            // Embed here, in parallel with extraction and lexical
+                            // indexing. The vectors travel with the text so the
+                            // semantic tier never has to touch the file again.
+                            let (units, content_hash) = match (model.as_ref(), content.as_deref()) {
+                                (Some(model), Some(text)) if !text.trim().is_empty() => {
+                                    let chunks = chunk_text(text, job.size as usize);
+                                    let vectors: Vec<(usize, usize, Vec<i8>)> = chunks
+                                        .into_par_iter()
+                                        .map(|(start, end, chunk)| {
+                                            (start, end, model.embed_to_i8(&chunk))
+                                        })
+                                        .collect();
+                                    (vectors, Some(format!("{:x}", fnv_hash(text))))
+                                }
+                                _ => (Vec::new(), None),
+                            };
+
+                            let done = extract_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            // Report the first completion too: with fewer than five
+                            // files the old condition kept the UI and the daemon
+                            // `health` RPC at "0/N" until the whole batch finished,
+                            // which reads as a stall even when extraction is fine.
+                            if done == 1 || done.is_multiple_of(5) || done == extract_total {
+                                let mut st = producer_status.write();
+                                st.extract_done = done;
+                                st.current_status =
+                                    format!("Extracting text… {}/{} files", done, extract_total);
+                                Self::emit_status(&producer_app, &st);
+                            }
+
+                            // Consumer may be gone only if the crawl is shutting
+                            // down; dropping the work is safe in that case.
+                            let _ = tx.send(ExtractedWork {
+                                node_id: job.node_id,
+                                path: job.path.clone(),
+                                name: job.name.clone(),
+                                modified: job.modified,
+                                size: job.size,
+                                content,
+                                units,
+                                content_hash,
+                                image_sig,
+                                image_phash,
+                                phash_needs_refresh: job.phash_needs_refresh,
+                                retry,
+                            });
+                        })
+                    };
+                    Self::run_extraction(extract);
                 });
 
                 // Single writer for both indexes (Tantivy requires one).
@@ -2696,6 +2734,54 @@ fn last_modified_secs(paths: &[PathBuf]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_scan_finishes_while_extraction_yields_to_it() {
+        use crate::embed::scanner::ExactScanner;
+        use crate::embed::units::{Unit, UnitStore};
+        use rayon::prelude::*;
+
+        let flag = Arc::new(AtomicBool::new(true));
+        let yielding = Arc::new(AtomicUsize::new(0));
+        let workers = rayon::current_num_threads();
+        let crawl = {
+            let (flag, yielding) = (Arc::clone(&flag), Arc::clone(&yielding));
+            thread::spawn(move || {
+                IndexerManager::run_extraction(|| {
+                    (0..workers * 4).into_par_iter().for_each(|_| {
+                        yielding.fetch_add(1, Ordering::SeqCst);
+                        IndexerManager::yield_to_queries(&flag);
+                    })
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while yielding.load(Ordering::SeqCst) < workers && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let query = thread::spawn(move || {
+            let mut store = UnitStore::new(2);
+            for id in 0..64 {
+                let unit = Unit {
+                    id,
+                    node_id: id,
+                    byte_start: 0,
+                    byte_end: 1,
+                    model_id: 1,
+                };
+                store.add_unit(unit, &[127, 0]);
+            }
+            let _ = tx.send(ExactScanner::scan(&[127, 0], &store, None, 5).len());
+        });
+        let hits = rx.recv_timeout(Duration::from_secs(10));
+        // Release the workers before asserting so a failure cannot hang.
+        flag.store(false, Ordering::SeqCst);
+        crawl.join().unwrap();
+        query.join().unwrap();
+        assert_eq!(hits, Ok(5), "query starved by yielding extraction workers");
+    }
 
     fn entry(modified: u64, size: u64, content_pending: bool) -> FileEntry {
         FileEntry {

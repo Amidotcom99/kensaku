@@ -604,10 +604,17 @@ fn run_search(
         modified_after.as_deref(),
         mode == "exhaustive",
     );
+    // `ext` and `modified_after` are interpolated into the query string, so
+    // validate the final composed query as well: they must not be able to
+    // inject another scope or operator.
+    policy
+        .validate_query_scope(&composed)
+        .map_err(ToolFailure::Invalid)?;
 
-    let response = session
+    let mut response = session
         .search_page(&composed, page_size, offset)
         .map_err(ToolFailure::Execution)?;
+    policy.restrict_response(&mut response, offset);
 
     // Defense in depth: even a scoped query is filtered by the policy before
     // any path is returned to the model.
@@ -619,21 +626,16 @@ fn run_search(
             .iter()
             .skip(offset)
             .take(page_size)
-            .filter(|result| policy.path_allowed(&result.path))
             .collect()
     } else {
-        response
-            .results
-            .iter()
-            .filter(|result| policy.path_allowed(&result.path))
-            .collect()
+        response.results.iter().collect()
     };
 
     let paths: Vec<String> = page.iter().map(|result| result.path.clone()).collect();
     let snippets = snippet_query
         .map(str::trim)
         .filter(|query| !query.is_empty())
-        .map(|query| session.snippets(&paths, query))
+        .map(|query| policy.snippets(&paths, query))
         .unwrap_or_else(|| vec![None; paths.len()]);
 
     let mut snippet_budget_chars = SEARCH_TOKEN_BUDGET.saturating_mul(4);
@@ -726,19 +728,20 @@ fn run_search_keyset(
         modified_after.as_deref(),
         true,
     );
+    policy
+        .validate_query_scope(&composed)
+        .map_err(ToolFailure::Invalid)?;
 
     let mut response = session
         .search_page_after(&composed, page_size, start_after)
         .map_err(ToolFailure::Execution)?;
-    response
-        .results
-        .retain(|result| policy.path_allowed(&result.path));
+    policy.restrict_response(&mut response, 0);
 
     let paths: Vec<String> = response.results.iter().map(|r| r.path.clone()).collect();
     let snippets = snippet_query
         .map(str::trim)
         .filter(|query| !query.is_empty())
-        .map(|query| session.snippets(&paths, query))
+        .map(|query| policy.snippets(&paths, query))
         .unwrap_or_else(|| vec![None; paths.len()]);
 
     let mut snippet_budget_chars = SEARCH_TOKEN_BUDGET.saturating_mul(4);

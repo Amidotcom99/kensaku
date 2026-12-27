@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 static CURRENT_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -226,7 +226,7 @@ pub async fn search(
     let indexer = std::sync::Arc::clone(&state.indexer);
     let offset = offset.unwrap_or(0);
     let resp = tauri::async_runtime::spawn_blocking(move || {
-        indexer.query_in_flight.store(true, Ordering::SeqCst);
+        let _in_flight = crate::indexer::QueryInFlight::begin(&indexer.query_in_flight);
 
         let metadata = indexer.metadata.read();
         let content_index = indexer.content_index.read();
@@ -258,7 +258,6 @@ pub async fn search(
             false,
         );
 
-        indexer.query_in_flight.store(false, Ordering::SeqCst);
         record_query_latency(started.elapsed().as_micros() as u64);
         resp
     })
@@ -334,7 +333,7 @@ pub async fn legacy_search(
     }
 
     let indexer = &state.indexer;
-    indexer.query_in_flight.store(true, Ordering::SeqCst);
+    let _in_flight = crate::indexer::QueryInFlight::begin(&indexer.query_in_flight);
 
     let metadata = indexer.metadata.read();
     let content_index = indexer.content_index.read();
@@ -352,7 +351,6 @@ pub async fn legacy_search(
         max_results,
     );
 
-    indexer.query_in_flight.store(false, Ordering::SeqCst);
     record_query_latency(started.elapsed().as_micros() as u64);
     Ok(results)
 }
@@ -581,7 +579,12 @@ pub async fn open_file(path: String, state: State<'_, AppState>) -> Result<(), S
     // The webview may only ask the OS opener for files the user actually has
     // in the index; otherwise an injected path could launch an executable or
     // installer outside the watched folders.
-    let indexed = {
+    let indexed = if let Some(daemon) = state.daemon.as_ref() {
+        // In daemon mode this process only has a startup snapshot of the
+        // metadata. Ask the process that owns the index so files indexed
+        // after launch can still be opened.
+        daemon.contains_path(&path)?
+    } else {
         let metadata = state.indexer.metadata.read();
         metadata.get(requested).is_some()
             || std::fs::canonicalize(requested)
@@ -1164,6 +1167,7 @@ pub async fn save_config(
     // Apply window-mode changes to the live window, then re-register the
     // global shortcut so a newly chosen key works without a restart. App mode
     // has no summon shortcut: the window is already in the taskbar.
+    crate::main_window::apply_app_mode(&app, &config.app_mode, config.is_setup_complete);
     if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
         crate::main_window::apply_mode(&window, &config.app_mode);
     }
@@ -1182,12 +1186,27 @@ pub async fn save_config(
 /// time) and calls this when the wizard closes, so the chosen mode only takes
 /// effect once setup stops owning the window.
 #[tauri::command]
-pub async fn apply_window_mode(app: AppHandle) -> Result<(), String> {
-    let config = KensakuConfig::load();
-    if let Some(window) = app.get_webview_window(crate::main_window::LABEL) {
-        crate::main_window::apply_mode(&window, &config.app_mode);
+pub fn apply_window_mode(window: WebviewWindow) {
+    if !window.is_visible().unwrap_or(false) {
+        return;
     }
-    Ok(())
+    let config = KensakuConfig::load();
+    crate::main_window::apply_app_mode(
+        window.app_handle(),
+        &config.app_mode,
+        config.is_setup_complete,
+    );
+    crate::main_window::apply_mode(&window, &config.app_mode);
+}
+
+// Keep this command synchronous: the window check and activation policy
+// change run together on the same thread as native window hiding.
+#[tauri::command]
+pub fn apply_setup_window_mode(window: WebviewWindow) {
+    if window.is_visible().unwrap_or(false) {
+        let config = KensakuConfig::load();
+        crate::main_window::apply_app_mode(window.app_handle(), &config.app_mode, false);
+    }
 }
 
 #[tauri::command]
@@ -1201,11 +1220,15 @@ pub async fn is_setup_configured() -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub async fn run_setup_again() -> Result<(), String> {
+pub fn run_setup_again(window: WebviewWindow) -> Result<(), String> {
+    if !window.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
     let mut config = KensakuConfig::load();
     config.is_setup_complete = false;
     config.first_scan_done = false;
     config.save()?;
+    crate::main_window::apply_app_mode(window.app_handle(), &config.app_mode, false);
     Ok(())
 }
 
@@ -1656,20 +1679,33 @@ pub async fn run_doctor_action(
         }
         "restart-watcher" => {
             // A fresh crawl restarts the watcher at its end, and re-reads
-            // anything that changed while it was down.
-            if state.daemon.is_some() {
-                return Err(
-                    "The index is owned by the Kensaku daemon. Restart it instead.".to_string(),
+            // anything that changed while it was down. Keep the existing
+            // index (including entries for disconnected drives) on the normal
+            // path; only rebuild when the content index itself is missing.
+            if let Some(daemon) = state.daemon.as_ref() {
+                daemon.rescan()?;
+                return Ok(
+                    "Restarting indexing; the watcher comes back when the scan finishes."
+                        .to_string(),
                 );
             }
-            state.indexer.clone().rebuild_all()?;
+            let index_writable = state
+                .indexer
+                .content_index
+                .read()
+                .as_ref()
+                .is_some_and(|index| index.is_writable());
+            if index_writable {
+                state.indexer.start_indexing_when_idle();
+            } else {
+                state.indexer.clone().rebuild_all()?;
+            }
             Ok("Restarting indexing; the watcher comes back when the scan finishes.".to_string())
         }
         "reindex" => {
-            if state.daemon.is_some() {
-                return Err(
-                    "The index is owned by the Kensaku daemon. Restart it instead.".to_string(),
-                );
+            if let Some(daemon) = state.daemon.as_ref() {
+                daemon.rebuild_index()?;
+                return Ok("Rebuilding the index.".to_string());
             }
             state.indexer.clone().rebuild_all()?;
             Ok("Rebuilding the index.".to_string())
@@ -1727,12 +1763,10 @@ pub async fn reset_all(
 
 #[tauri::command]
 pub async fn rebuild_index(state: State<'_, AppState>) -> Result<(), String> {
-    // In daemon mode this window is a read-only client; the daemon owns the
-    // stores and there is no safe way to wipe them from here.
-    if state.daemon.is_some() {
-        return Err(
-            "The index is owned by the Kensaku daemon. Stop the daemon, then rebuild.".to_string(),
-        );
+    // In daemon mode this window is a read-only client. Ask the process that
+    // owns the stores to wipe and rebuild them in place.
+    if let Some(daemon) = state.daemon.as_ref() {
+        return daemon.rebuild_index();
     }
     state.indexer.clone().rebuild_all()
 }

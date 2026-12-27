@@ -39,6 +39,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Longest accepted request line or header line, terminator included.
+const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// SSE keepalive interval, well under typical proxy timeouts.
@@ -244,13 +246,25 @@ struct Request {
     body: Vec<u8>,
 }
 
-/// Reads one HTTP/1.x request (headers + bounded body). Returns `None` on
-/// parse failure, EOF, or an oversized/malformed request.
-fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
+/// Reads one line of at most [`MAX_LINE_BYTES`]. This runs before the token is
+/// checked, so an endless line must not grow the buffer. Returns `None` on EOF,
+/// an over-long or unterminated line, or invalid UTF-8.
+fn read_line_bounded(reader: &mut impl BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    reader
+        .take(MAX_LINE_BYTES as u64)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.last() != Some(&b'\n') {
         return None;
     }
+    String::from_utf8(line).ok()
+}
+
+/// Reads one HTTP/1.x request (headers + bounded body). Returns `None` on
+/// parse failure, EOF, or an oversized/malformed request.
+fn read_request(reader: &mut impl BufRead) -> Option<Request> {
+    let request_line = read_line_bounded(reader)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let target = parts.next()?.to_string();
@@ -264,11 +278,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     let mut token = None;
     let mut header_lines = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).ok()?;
-        if read == 0 {
-            return None;
-        }
+        let line = read_line_bounded(reader)?;
         let line = line.trim_end();
         if line.is_empty() {
             break;
@@ -470,11 +480,11 @@ fn handle_rest_search(request: &Request, state: &HttpState) -> HttpResponse {
             Err(error) => return json!({"error": error}),
         };
         match session.search_page(&query, limit, 0) {
-            Ok(response) => {
+            Ok(mut response) => {
+                policy.restrict_response(&mut response, 0);
                 let results: Vec<Value> = response
                     .results
                     .iter()
-                    .filter(|result| policy.path_allowed(&result.path))
                     .map(|result| {
                         json!({
                             "path": result.path,
@@ -707,6 +717,28 @@ mod tests {
     }
 
     #[test]
+    fn over_long_lines_are_rejected_without_buffering_them() {
+        let endless = |prefix: &str| {
+            BufReader::new(
+                std::io::Cursor::new(prefix.as_bytes().to_vec())
+                    .chain(std::io::repeat(b'a').take(64 * MAX_LINE_BYTES as u64)),
+            )
+        };
+        for prefix in ["GET /", "GET / HTTP/1.1\r\nX-Pad: "] {
+            let mut reader = endless(prefix);
+            assert!(read_request(&mut reader).is_none());
+            let mut left = Vec::new();
+            reader.read_to_end(&mut left).unwrap();
+            assert!(left.len() > 60 * MAX_LINE_BYTES, "read past the line cap");
+        }
+
+        let long = "b".repeat(MAX_LINE_BYTES / 2);
+        let raw = format!("GET /search?q={long} HTTP/1.1\r\nAuthorization: Bearer t\r\n\r\n");
+        let request = read_request(&mut raw.as_bytes()).unwrap();
+        assert_eq!(request.token.as_deref(), Some("t"));
+    }
+
+    #[test]
     fn rejects_missing_and_wrong_tokens() {
         let server = start_server("auth");
         let (status, _, _) = http(&server, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -889,7 +921,28 @@ mod tests {
             let files = [
                 (public.join("notes.txt"), "public needle note"),
                 (private.join("secret.txt"), "private needle secret"),
+                (private.join("ghost").join("hidden.txt"), "needle hidden"),
             ];
+            // Folders are indexed too, so scopes resolve as they do in the app.
+            std::fs::create_dir_all(private.join("ghost")).unwrap();
+            let folders = [public.clone(), private.clone(), private.join("ghost")];
+            for (idx, path) in folders.into_iter().enumerate() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                db.upsert(&FileEntry {
+                    id: idx as u64 + 100,
+                    char_bloom: crate::search::fuzzy::compute_char_mask(&name),
+                    path,
+                    name,
+                    extension: None,
+                    size: 0,
+                    modified: 0,
+                    is_dir: true,
+                    dev: 0,
+                    ino: 0,
+                    content_pending: false,
+                })
+                .unwrap();
+            }
             for (idx, (path, content)) in files.iter().enumerate() {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 std::fs::write(path, content).unwrap();
@@ -990,6 +1043,45 @@ mod tests {
             "out-of-scope in: token must be rejected, got: {error}"
         );
         assert!(payload.get("results").is_none());
+
+        // A missing folder inside the root shares its name with an indexed
+        // folder outside it: neither its files nor their count may show.
+        let ghost = public.join("ghost");
+        for query in ["needle", "mode:exhaustive needle", "mode:exhaustive"] {
+            let query = format!("{query} in:\"{}\"", ghost.to_string_lossy());
+            let response = handle_rest_search(&rest_search_request(&query), &state);
+            let payload: Value = serde_json::from_slice(&response.body).unwrap();
+            let results = payload["results"].as_array().unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| !result["path"].as_str().unwrap().contains("private")),
+                "{query}: {payload}"
+            );
+            assert_eq!(payload["total"], results.len(), "{query}: {payload}");
+        }
+
+        // A leading directory-looking word is implicit scope syntax, not text.
+        let implicit = format!("{}{} needle", private.display(), std::path::MAIN_SEPARATOR);
+        let response = handle_rest_search(&rest_search_request(&implicit), &state);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        if cfg!(windows) {
+            // `C:\...` lexes as an unknown `C:` key, which the parser treats as
+            // plain text rather than a scope, so it cannot widen anything.
+            let private = private.to_string_lossy();
+            let results = payload["results"].as_array().unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| !result["path"].as_str().unwrap().starts_with(&*private))
+            );
+        } else {
+            let error = payload["error"].as_str().unwrap();
+            assert!(
+                error.contains("outside the configured agent scope"),
+                "implicit directory scope must be rejected, got: {error}"
+            );
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);

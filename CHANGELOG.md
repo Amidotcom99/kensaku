@@ -14,25 +14,90 @@ versioning: [SemVer](https://semver.org/).
   settings and index across `scoop update`.
 
 ### Fixed
+- **Searching while indexing no longer freezes the app** (#206). Extraction
+  workers paused for a running search on the same threads that search needed, so
+  each could wait for the other forever. Pausing indexing could block search the
+  same way. Extraction now has its own threads.
+- **A category chip no longer opens an empty list when it shows a count**
+  (#263). Counts cover every match but rows load a page at a time, so a match
+  past the first page was counted and never shown. Picking such a category now
+  loads further pages until there is something to show.
+- **The Semantic index health check no longer blames missing model files**
+  (#270). When semantic units are still zero it now reports whether files or
+  content documents are missing, stays quiet while a scan is in progress, and
+  offers a rebuild action when indexed content exists but has not produced
+  units. In daemon mode the live scan state, index counts and rebuild/rescan
+  actions are routed through the daemon, so the check stays accurate and the
+  buttons work; unavailable live state is reported instead of diagnosing from
+  the stale read-only snapshot, and restarting the watcher keeps the existing
+  index on the normal path rather than wiping it.
 - **One unreadable folder no longer stops live updates for the folders after
   it** (#265). On Linux the watcher stopped registering directories at the
   first one it could not open, such as a Docker bind mount owned by another
   user, so changes elsewhere under the same root went unnoticed until a manual
   re-index. That directory is now skipped with a log line and the rest of the
   tree is still watched.
+- **Spelling variants are mixed into full result pages** (#281). The
+  folded/trigram tier now runs on every content query instead of only when the
+  exact tiers leave a shortfall, excludes documents already matched exactly
+  (preserving phrase and regex membership), and contributes a bounded number of
+  verified look-alike/one-edit hits just below the strongest exact matches.
+  Shortfall pages are still filled by variants (counting only newly inserted
+  rows when a variant also updates an existing candidate), filtered or
+  mixed-field hits do not consume slots they cannot satisfy, and a query for
+  `enrollment` now finds a document containing `Enrolment` even when exact
+  files fill the limit.
+- **Removing a directory no longer corrupts the indexed paths of its children**
+  (#272). When the last arena node was swapped into the removed slot, a child
+  pointing at the removed directory could resolve under the wrong path or past
+  the end of the arena. Direct children are now detached with their full paths
+  preserved before the removal, and the path builder guards stale parent
+  indices.
+- **Quoted phrases and hyphenated part numbers now match strictly** (#260).
+  Quoted phrases require their words to appear adjacently and in order instead
+  of matching documents that merely contain the same words anywhere. A
+  hyphenated identifier such as `301-785-402-0` is matched as one adjacent,
+  in-order sequence of parts (the hyphen is a token boundary like whitespace),
+  so documents with those parts elsewhere or a different trailing part no
+  longer appear. Exact-phrase and identifier queries skip the folded, semantic
+  and visual tiers, and use a strict metadata name/path matcher so names-only
+  files, directories and `path:` terms still match exactly without admitting
+  fuzzy gap matches.
+- **`path:` terms always match part of a path,** even when quoted or hyphenated,
+  and no longer hide spelling variants or crowd out matches inside the folder.
 - **Agent scope is enforced on every transport, not just the MCP tools.** The
-  daemon search RPC and loopback HTTP `GET /search` now reject caller-supplied
-  `in:` scopes outside `agent_scoped_roots`, compose the configured roots in,
-  and post-filter results. Daemon `get_snippets` applies the same scope,
-  credential denylist and index-membership checks as `read_snippet`.
+  agent-facing daemon search RPC and loopback HTTP `GET /search` now reject
+  caller-supplied query scopes outside `agent_scoped_roots` (including implicit
+  leading directory scopes), compose the configured roots in, and post-filter
+  results. Daemon `get_snippets` applies the same scope, credential denylist and
+  index-membership checks as `read_snippet`. The desktop app keeps full-index
+  access through its own daemon path, so agent scoping never hides the user's
+  own files from Kensaku.
+- **Agents limited to certain folders no longer see counts from outside them.**
+  Match totals, category counts and folder suggestions could describe files the
+  agent is not allowed to see. Their names and contents were already hidden.
 - **`open_file` only opens indexed files.** The desktop command refuses paths
   that are not part of the index instead of handing an arbitrary webview path to
-  the OS opener.
+  the OS opener, checking the daemon's live index when one owns the data.
 - **Local daemon and HTTP tokens come from the OS CSPRNG.** Legacy pid/timestamp
   tokens are rotated on load.
+- **Symlinks can no longer expose credential files to agents.** An indexed link
+  with a harmless name, such as `notes.txt` pointing at a private key, passed
+  the name-based credential check. The check now covers the link target too, for
+  direct reads, search snippets and symbol lookup.
+- **ONNX Runtime telemetry is disabled.** The bundled Microsoft build of ONNX
+  Runtime, used for OCR and smart embeddings, sends usage telemetry to Microsoft
+  by default and stores a device ID. Kensaku did not turn this off in earlier
+  releases, so the "no telemetry" promise did not hold for it.
+- **The local HTTP server caps request line and header length.** An
+  unauthenticated local process could previously make it buffer an endless line.
 - **Release and CI hardening.** The macOS ONNX Runtime extraction step verifies
   the 7-Zip archive checksum, the updater signing key is only exposed to the
   bundling/signing steps, and all GitHub Actions are pinned to commit SHAs.
+- **Launcher mode stays out of the macOS Dock** while indexing in the background;
+  the setup wizard and desktop app mode remain visible in the Dock.
+- **Clicking the macOS Dock icon reopens the window** after it was closed to
+  the background.
 
 ## [1.0.20] — 2026-11-25
 

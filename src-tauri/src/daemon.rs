@@ -153,62 +153,6 @@ pub fn authenticate(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_bad_token() {
-        let err = authenticate("good", Some("bad"), Some(PROTOCOL_VERSION)).unwrap_err();
-        assert_eq!(err.0, -32001);
-    }
-
-    #[test]
-    fn rejects_version_mismatch() {
-        let err = authenticate("good", Some("good"), Some(999)).unwrap_err();
-        assert_eq!(err.0, -32002);
-    }
-
-    #[test]
-    fn accepts_matching_handshake() {
-        assert!(authenticate("good", Some("good"), Some(PROTOCOL_VERSION)).is_ok());
-    }
-
-    #[test]
-    fn socket_candidates_prefer_runtime_and_fall_back_to_config_dir() {
-        let runtime = PathBuf::from("/run/user/1000");
-        let config = PathBuf::from("/home/u/.config/kensaku");
-        assert_eq!(
-            socket_candidates(Some(&runtime), &config),
-            vec![runtime.join("kensaku.sock"), config.join("kensaku.sock")]
-        );
-        assert_eq!(
-            socket_candidates(None, &config),
-            vec![config.join("kensaku.sock")]
-        );
-        // When both resolve to the same directory the path is tried once.
-        assert_eq!(
-            socket_candidates(Some(&config), &config),
-            vec![config.join("kensaku.sock")]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn macos_does_not_spawn_a_helper_daemon() {
-        assert!(!daemon_spawn_allowed_on("macos"));
-        assert!(daemon_spawn_allowed_on("linux"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn no_daemon_env_is_honoured_and_empty_means_unset() {
-        assert!(!no_daemon_requested(None));
-        assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
-        assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
-    }
-}
-
 /// Whether the GUI may spawn its own helper daemon for `os`.
 ///
 /// macOS keeps indexing in the app process: the GUI received the TCC folder
@@ -234,8 +178,72 @@ fn no_daemon_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
+/// Index counts reported by the daemon's `health` RPC. The GUI's read-only
+/// manager is a startup snapshot, so its own counts can go stale after a
+/// daemon crawl or rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonIndexCounts {
+    pub nodes: usize,
+    pub content_docs: u64,
+    pub units: usize,
+}
+
+/// Live crawl/watcher flags and optional index counts reported by the
+/// daemon's `health` RPC. Counts are absent when `state_json()` failed (the
+/// daemon still reports its live flags) so the doctor can use the flags
+/// without treating missing counts as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonHealth {
+    pub watcher_ok: bool,
+    pub crawling: bool,
+    pub counts: Option<DaemonIndexCounts>,
+}
+
+fn parse_health_flags(value: &Value) -> Result<DaemonHealth, String> {
+    let watcher_ok = value
+        .get("watcher_ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "invalid health response: missing watcher_ok".to_string())?;
+    let crawling = value
+        .get("crawling")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            "daemon does not report live scan state (missing crawling); restart the daemon"
+                .to_string()
+        })?;
+    let counts = value.get("state").and_then(|state| {
+        let count = |key: &str| state.get(key).and_then(Value::as_u64);
+        let files = count("files")?;
+        let dirs = count("dirs")?;
+        let nodes = usize::try_from(files.saturating_add(dirs)).unwrap_or(usize::MAX);
+        let content_docs = count("content_docs")?;
+        let units = usize::try_from(count("semantic_units")?).unwrap_or(usize::MAX);
+        Some(DaemonIndexCounts {
+            nodes,
+            content_docs,
+            units,
+        })
+    });
+    Ok(DaemonHealth {
+        watcher_ok,
+        crawling,
+        counts,
+    })
+}
+
 #[derive(Clone, Copy)]
 pub struct DaemonClient;
+
+/// Calls a full-index RPC, falling back to its older name.
+///
+/// A daemon from 1.0.20 or earlier can still be running after an upgrade. It
+/// lacks the `_full` methods, and its plain ones are not agent-scoped.
+fn request_full(method: &str, legacy: &str, params: Value) -> Result<Value, String> {
+    match request(method, params.clone()) {
+        Err(error) if error == format!("unknown method {method}") => request(legacy, params),
+        result => result,
+    }
+}
 
 impl DaemonClient {
     #[cfg(unix)]
@@ -293,7 +301,8 @@ impl DaemonClient {
         offset: usize,
         snippets: bool,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
+            "search_full",
             "search",
             serde_json::json!({
                 "query": query,
@@ -305,14 +314,16 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
-    /// Keyset-paginated exhaustive search past the 10k cap (agent surfaces).
+    /// Keyset-paginated exhaustive search past the 10k cap for trusted GUI
+    /// callers.
     pub fn search_page_after(
         &self,
         query: String,
         limit: usize,
         start_after: &str,
     ) -> Result<crate::search::SearchResponse, String> {
-        let value = request(
+        let value = request_full(
+            "search_full",
             "search",
             serde_json::json!({
                 "query": query,
@@ -331,7 +342,8 @@ impl DaemonClient {
         paths: Vec<String>,
         query: &str,
     ) -> Result<Vec<crate::commands::SnippetDto>, String> {
-        let value = request(
+        let value = request_full(
+            "get_snippets_full",
             "get_snippets",
             serde_json::json!({
                 "paths": paths,
@@ -339,6 +351,17 @@ impl DaemonClient {
             }),
         )?;
         serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// Whether `path` is part of the daemon's live index. Used by the GUI's
+    /// file opener so a read-only startup snapshot cannot reject files the
+    /// daemon indexed later.
+    pub fn contains_path(&self, path: &str) -> Result<bool, String> {
+        let value = request("contains_path", serde_json::json!({ "path": path }))?;
+        value
+            .get("indexed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| "invalid contains_path response".to_string())
     }
 
     pub fn read_snippet(
@@ -421,6 +444,14 @@ impl DaemonClient {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
+    /// Live watcher/crawl flags from the daemon. The read-only GUI indexer
+    /// always reports `is_crawling == false` and `watcher_ok == false`, so
+    /// health checks must ask the process that owns the crawl.
+    pub fn health_flags(&self) -> Result<DaemonHealth, String> {
+        let value = request("health", serde_json::json!({}))?;
+        parse_health_flags(&value)
+    }
+
     pub fn get_config(&self) -> Result<KensakuConfig, String> {
         let value = request("get_config", serde_json::json!({}))?;
         serde_json::from_value(value).map_err(|e| e.to_string())
@@ -433,6 +464,14 @@ impl DaemonClient {
 
     pub fn reindex(&self) -> Result<(), String> {
         request("reindex", serde_json::json!({}))?;
+        Ok(())
+    }
+
+    /// Full in-place rebuild performed by the daemon that owns the index.
+    /// Unlike the MCP `reindex` RPC this is the GUI's explicit rebuild action,
+    /// so it is not gated on `mcp_allow_reindex`.
+    pub fn rebuild_index(&self) -> Result<(), String> {
+        request("rebuild", serde_json::json!({}))?;
         Ok(())
     }
 
@@ -469,4 +508,100 @@ fn daemon_binary_path() -> Option<std::path::PathBuf> {
     candidates.push(std::path::PathBuf::from("src-tauri/target/release").join(name));
     candidates.push(std::path::PathBuf::from("cli/target/debug").join(name));
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_token() {
+        let err = authenticate("good", Some("bad"), Some(PROTOCOL_VERSION)).unwrap_err();
+        assert_eq!(err.0, -32001);
+    }
+
+    #[test]
+    fn rejects_version_mismatch() {
+        let err = authenticate("good", Some("good"), Some(999)).unwrap_err();
+        assert_eq!(err.0, -32002);
+    }
+
+    #[test]
+    fn accepts_matching_handshake() {
+        assert!(authenticate("good", Some("good"), Some(PROTOCOL_VERSION)).is_ok());
+    }
+
+    #[test]
+    fn socket_candidates_prefer_runtime_and_fall_back_to_config_dir() {
+        let runtime = PathBuf::from("/run/user/1000");
+        let config = PathBuf::from("/home/u/.config/kensaku");
+        assert_eq!(
+            socket_candidates(Some(&runtime), &config),
+            vec![runtime.join("kensaku.sock"), config.join("kensaku.sock")]
+        );
+        assert_eq!(
+            socket_candidates(None, &config),
+            vec![config.join("kensaku.sock")]
+        );
+        // When both resolve to the same directory the path is tried once.
+        assert_eq!(
+            socket_candidates(Some(&config), &config),
+            vec![config.join("kensaku.sock")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_does_not_spawn_a_helper_daemon() {
+        assert!(!daemon_spawn_allowed_on("macos"));
+        assert!(daemon_spawn_allowed_on("linux"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_daemon_env_is_honoured_and_empty_means_unset() {
+        assert!(!no_daemon_requested(None));
+        assert!(!no_daemon_requested(Some(std::ffi::OsStr::new(""))));
+        assert!(no_daemon_requested(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    #[test]
+    fn health_flags_require_live_and_index_counts() {
+        let parsed = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": false,
+            "state": {
+                "files": 12,
+                "dirs": 3,
+                "content_docs": 9,
+                "semantic_units": 40,
+            },
+        }))
+        .expect("valid health response");
+        assert!(parsed.watcher_ok);
+        assert!(!parsed.crawling);
+        let counts = parsed.counts.expect("index counts");
+        assert_eq!(counts.nodes, 15);
+        assert_eq!(counts.content_docs, 9);
+        assert_eq!(counts.units, 40);
+
+        // The daemon's error arm still reports live flags without `state`;
+        // keep those flags and treat counts as unknown instead of discarding
+        // the whole response.
+        let flags_only = parse_health_flags(&serde_json::json!({
+            "watcher_ok": true,
+            "crawling": true,
+        }))
+        .expect("flags without counts");
+        assert!(flags_only.watcher_ok);
+        assert!(flags_only.crawling);
+        assert!(flags_only.counts.is_none());
+
+        // A pre-PR daemon cannot report live crawl state; make that distinct
+        // from a malformed response so Health can say the state is unavailable.
+        let err = parse_health_flags(&serde_json::json!({"watcher_ok": true}))
+            .expect_err("missing crawling");
+        assert!(err.contains("live scan state"), "got: {err}");
+        assert!(parse_health_flags(&serde_json::json!({"crawling": false})).is_err());
+    }
 }

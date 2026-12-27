@@ -10,11 +10,118 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, RegexQuery, TermQuery,
+    AllQuery, BooleanQuery, EnableScoring, Explanation, Occur, Query, QueryClone, QueryParser,
+    RangeQuery, RegexQuery, Scorer, TermQuery, Weight,
 };
 use tantivy::schema::*;
 use tantivy::tokenizer::NgramTokenizer;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{
+    DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SeekDangerResult,
+    SegmentReader, TERMINATED, TantivyDocument, Term, doc,
+};
+
+/// Wraps an exact query used as a `MustNot` clause so its scorer exposes a
+/// safe `seek_danger`. Tantivy 0.27's `PhraseScorer::seek_danger` asserts that
+/// the target is not before the current doc, while `Exclude` probes with the
+/// first underlying doc (which may precede the phrase's first match). Routing
+/// probes through the normal `seek` keeps phrase exclusions panic-free without
+/// changing which documents match.
+#[derive(Debug)]
+struct SafeExclusionQuery {
+    inner: Box<dyn Query>,
+}
+
+impl Clone for SafeExclusionQuery {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.box_clone(),
+        }
+    }
+}
+
+impl Query for SafeExclusionQuery {
+    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(SafeExclusionWeight {
+            inner: self.inner.weight(enable_scoring)?,
+        }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.inner.query_terms(visitor);
+    }
+}
+
+struct SafeExclusionWeight {
+    inner: Box<dyn Weight>,
+}
+
+impl Weight for SafeExclusionWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(Box::new(SafeExclusionScorer {
+            inner: self.inner.scorer(reader, boost)?,
+        }))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        self.inner.explain(reader, doc)
+    }
+
+    fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
+        self.inner.count(reader)
+    }
+}
+
+struct SafeExclusionScorer {
+    inner: Box<dyn Scorer>,
+}
+
+impl DocSet for SafeExclusionScorer {
+    fn advance(&mut self) -> DocId {
+        self.inner.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        let doc = self.inner.doc();
+        if doc == TERMINATED || doc >= target {
+            doc
+        } else {
+            self.inner.seek(target)
+        }
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if target >= TERMINATED {
+            return SeekDangerResult::SeekLowerBound(target);
+        }
+        let doc = self.inner.doc();
+        if doc == target {
+            SeekDangerResult::Found
+        } else if doc < target {
+            let next = self.inner.seek(target);
+            if next == target {
+                SeekDangerResult::Found
+            } else {
+                SeekDangerResult::SeekLowerBound(next)
+            }
+        } else {
+            SeekDangerResult::SeekLowerBound(doc)
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.inner.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+}
+
+impl Scorer for SafeExclusionScorer {
+    fn score(&mut self) -> Score {
+        self.inner.score()
+    }
+}
 
 /// Converts a size predicate into Tantivy term bounds over the `size` fast
 /// field.
@@ -186,12 +293,42 @@ fn parse_near_distance(tok: &str) -> Option<u32> {
 /// on both sides (leading, trailing typo, doubled `a near[2] near[3] b`, where
 /// the last distance wins to match the parser) it is dropped, mirroring the
 /// query parser which never pushes it into the term list.
-pub fn rewrite_near_in_group(input: &str) -> String {
+/// Splits a proximity expression into operands, keeping a double-quoted
+/// phrase as one unit even though it contains whitespace.
+///
+/// `rewrite_near_in_group` receives expressions built from already-parsed
+/// terms, and a quoted phrase or hyphenated identifier is wrapped in quotes by
+/// the search layer so its parts stay bound together: `"alpha beta" near[3]
+/// gamma` must become `"alpha beta gamma"~3`, not `alpha "beta gamma"~3`.
+fn near_units(input: &str) -> Vec<String> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.starts_with('"') && !token.ends_with('"') {
+            let mut end = i + 1;
+            while end < tokens.len() && !tokens[end].ends_with('"') {
+                end += 1;
+            }
+            if end < tokens.len() {
+                units.push(tokens[i..=end].join(" "));
+                i = end + 1;
+                continue;
+            }
+        }
+        units.push(token.to_string());
+        i += 1;
+    }
+    units
+}
+
+pub fn rewrite_near_in_group(input: &str) -> String {
+    let tokens = near_units(input);
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if parse_near_distance(tokens[i]).is_some() {
+        if parse_near_distance(&tokens[i]).is_some() {
             i += 1;
             continue;
         }
@@ -200,7 +337,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
         // spaces inside a single word.
         let mut terms: Vec<String> = Vec::new();
         {
-            let cleaned = sanitize_query_text(tokens[i]).trim().to_string();
+            let cleaned = sanitize_query_text(&tokens[i]).trim().to_string();
             if !cleaned.is_empty() {
                 terms.push(cleaned);
             }
@@ -212,7 +349,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
             // Scan a run of operators; only the last distance in a run binds.
             let mut last_op: Option<u32> = None;
             while j < tokens.len()
-                && let Some(d) = parse_near_distance(tokens[j])
+                && let Some(d) = parse_near_distance(&tokens[j])
             {
                 last_op = Some(d);
                 j += 1;
@@ -223,7 +360,7 @@ pub fn rewrite_near_in_group(input: &str) -> String {
             if j >= tokens.len() {
                 break; // unbound trailing operator
             }
-            let cleaned = sanitize_query_text(tokens[j]).trim().to_string();
+            let cleaned = sanitize_query_text(&tokens[j]).trim().to_string();
             if !cleaned.is_empty() {
                 slop += d;
                 bound = true;
@@ -332,6 +469,15 @@ pub enum FieldKind {
     Content,
 }
 
+/// One required clause in a content search.
+#[derive(Debug, Clone, Copy)]
+pub struct ContentGroup<'a> {
+    pub kind: FieldKind,
+    pub text: &'a str,
+    /// Require the analyzed tokens to appear adjacently and in order.
+    pub phrase: bool,
+}
+
 /// Filters pushed into the Tantivy query before top-k collection.
 ///
 /// Only positive clauses are represented. Type/lang/name/path and negations
@@ -341,11 +487,14 @@ pub enum FieldKind {
 pub struct ContentFilters {
     pub ext: Option<String>,
     pub size: Option<crate::query::ast::RangeOp>,
+    /// ASCII substrings the path must contain, ignoring case. `/` also matches
+    /// `\` on Windows.
+    pub path_contains: Vec<String>,
 }
 
 impl ContentFilters {
     pub fn is_empty(&self) -> bool {
-        self.ext.is_none() && self.size.is_none()
+        self.ext.is_none() && self.size.is_none() && self.path_contains.is_empty()
     }
 }
 
@@ -821,6 +970,23 @@ impl ContentIndex {
         )
     }
 
+    /// Like [`Self::search_groups_with_regex`], over typed content groups.
+    pub fn search_groups_with_regex_query(
+        &self,
+        groups: &[ContentGroup<'_>],
+        regex_patterns: &[&str],
+        limit: usize,
+        path_prefix: Option<&str>,
+    ) -> ContentSearchOutcome {
+        self.search_groups_filtered_query(
+            groups,
+            regex_patterns,
+            limit,
+            path_prefix,
+            &ContentFilters::default(),
+        )
+    }
+
     /// Like [`Self::search_groups_with_regex`], with positive ext/size filters
     /// pushed into the Tantivy query before top-k collection.
     pub fn search_groups_filtered(
@@ -831,31 +997,27 @@ impl ContentIndex {
         path_prefix: Option<&str>,
         filters: &ContentFilters,
     ) -> ContentSearchOutcome {
-        let mut hints = Vec::new();
+        let groups: Vec<ContentGroup<'_>> = groups
+            .iter()
+            .map(|&(kind, text)| ContentGroup {
+                kind,
+                text,
+                phrase: false,
+            })
+            .collect();
+        self.search_groups_filtered_query(&groups, regex_patterns, limit, path_prefix, filters)
+    }
 
-        let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for &(kind, text) in groups {
-            let sanitized = if contains_near(text) {
-                rewrite_near_in_group(text)
-            } else {
-                sanitize_query_text(text)
-            };
-            if sanitized.trim().is_empty() {
-                continue;
-            }
-            let fields = match kind {
-                FieldKind::Any => vec![self.filename_field, self.content_field],
-                FieldKind::Name => vec![self.filename_field],
-                FieldKind::Content => vec![self.content_field],
-            };
-            let mut parser = QueryParser::for_index(&self.index, fields);
-            parser.set_conjunction_by_default();
-            // `sanitize_query_text` removes every parser metacharacter, so this
-            // should always succeed; skip the group if it somehow does not.
-            if let Ok(parsed) = parser.parse_query(&sanitized) {
-                plain_clauses.push((Occur::Must, parsed));
-            }
-        }
+    /// Content search over groups that may require strict phrase adjacency.
+    pub fn search_groups_filtered_query(
+        &self,
+        groups: &[ContentGroup<'_>],
+        regex_patterns: &[&str],
+        limit: usize,
+        path_prefix: Option<&str>,
+        filters: &ContentFilters,
+    ) -> ContentSearchOutcome {
+        let mut hints = Vec::new();
 
         let mut regex_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         for &pattern in regex_patterns {
@@ -889,11 +1051,7 @@ impl ContentIndex {
             }
         }
 
-        let plain_query: Option<Box<dyn Query>> = if plain_clauses.is_empty() {
-            None
-        } else {
-            Some(Box::new(BooleanQuery::new(plain_clauses)))
-        };
+        let plain_query = self.parse_content_groups(groups);
         let regex_query: Option<Box<dyn Query>> = if regex_clauses.is_empty() {
             None
         } else {
@@ -918,7 +1076,50 @@ impl ContentIndex {
         ContentSearchOutcome { matches, hints }
     }
 
-    /// Folded trigram search used only when exact BM25 left a shortfall.
+    /// Parses field-scoped plain term groups into one conjunction query.
+    fn parse_content_groups(&self, groups: &[ContentGroup<'_>]) -> Option<Box<dyn Query>> {
+        let mut plain_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for group in groups {
+            let (kind, text) = (group.kind, group.text);
+            let sanitized = if group.phrase {
+                // Quoting the already-sanitized text makes QueryParser emit a
+                // PhraseQuery (or a single-term query) for each target field,
+                // so every token must appear adjacently and in order.
+                let cleaned = sanitize_query_text(text);
+                let cleaned = cleaned.trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                format!("\"{cleaned}\"")
+            } else if contains_near(text) {
+                rewrite_near_in_group(text)
+            } else {
+                sanitize_query_text(text)
+            };
+            if sanitized.trim().is_empty() {
+                continue;
+            }
+            let fields = match kind {
+                FieldKind::Any => vec![self.filename_field, self.content_field],
+                FieldKind::Name => vec![self.filename_field],
+                FieldKind::Content => vec![self.content_field],
+            };
+            let mut parser = QueryParser::for_index(&self.index, fields);
+            parser.set_conjunction_by_default();
+            // `sanitize_query_text` removes every parser metacharacter, so this
+            // should always succeed; skip the group if it somehow does not.
+            if let Ok(parsed) = parser.parse_query(&sanitized) {
+                plain_clauses.push((Occur::Must, parsed));
+            }
+        }
+        if plain_clauses.is_empty() {
+            None
+        } else {
+            Some(Box::new(BooleanQuery::new(plain_clauses)))
+        }
+    }
+
+    /// Folded trigram search for look-alikes and spelling variants.
     ///
     /// Candidates are retrieved from the 3-gram field, then verified against
     /// the stored raw text with a length-dependent edit budget. This rejects
@@ -936,6 +1137,28 @@ impl ContentIndex {
     pub fn search_folded_filtered(
         &self,
         query: &str,
+        limit: usize,
+        path_prefix: Option<&str>,
+        filters: &ContentFilters,
+    ) -> Vec<ContentMatch> {
+        self.search_folded_filtered_excluding(query, &[], &[], limit, path_prefix, filters)
+    }
+
+    /// Folded search that skips documents already matched exactly by
+    /// `exclude_groups` and enforces exact `required_groups` (for example
+    /// `name:` constraints in a mixed field query).
+    ///
+    /// Ranked results mix a small number of folded hits into a full exact
+    /// result set, so returning exact documents again would waste the bounded
+    /// slot and hide the spelling variant that prompted the search (#281).
+    /// Exact membership is checked with the parsed query's own semantics
+    /// (including phrase literals such as `main.rs`) via each candidate's
+    /// explanation, avoiding a `PhraseScorer` inside a `MustNot` clause.
+    pub fn search_folded_filtered_excluding(
+        &self,
+        query: &str,
+        exclude_groups: &[ContentGroup<'_>],
+        required_groups: &[ContentGroup<'_>],
         limit: usize,
         path_prefix: Option<&str>,
         filters: &ContentFilters,
@@ -979,7 +1202,18 @@ impl ContentIndex {
             return Vec::new();
         }
 
-        let boolean_query: Box<dyn Query> = Box::new(BooleanQuery::new(term_groups));
+        let folded_query: Box<dyn Query> = Box::new(BooleanQuery::new(term_groups));
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, folded_query)];
+        if let Some(required) = self.parse_content_groups(required_groups) {
+            clauses.push((Occur::Must, required));
+        }
+        if let Some(exact) = self.parse_content_groups(exclude_groups) {
+            clauses.push((
+                Occur::MustNot,
+                Box::new(SafeExclusionQuery { inner: exact }),
+            ));
+        }
+        let boolean_query: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
         let effective_query = self.effective_query(boolean_query, path_prefix, filters);
 
         let searcher = self.reader.searcher();
@@ -1079,6 +1313,17 @@ impl ContentIndex {
                 Occur::Must,
                 Box::new(RangeQuery::new(lower, upper)) as Box<dyn Query>,
             ));
+        }
+        for part in &filters.path_contains {
+            let mut escaped = regex::escape(part);
+            if cfg!(windows) {
+                escaped = escaped.replace('/', r"[/\\]");
+            }
+            if let Ok(query) =
+                RegexQuery::from_pattern(&format!("(?is).*{escaped}.*"), self.path_field)
+            {
+                clauses.push((Occur::Must, Box::new(query) as Box<dyn Query>));
+            }
         }
         clauses
     }
@@ -1592,6 +1837,28 @@ mod tests {
         );
         // Plain tokens still pass through sanitization.
         assert_eq!(rewrite_near_in_group("a near[1] c++"), "\"a c\"~1");
+    }
+
+    #[test]
+    fn rewrite_near_keeps_quoted_units_bound() {
+        // A quoted phrase stays one unit, so every one of its tokens is bound
+        // to the near[] phrase instead of only the last word before the gap.
+        assert_eq!(
+            rewrite_near_in_group("\"alpha beta\" near[3] gamma"),
+            "\"alpha beta gamma\"~3"
+        );
+        // Hyphenated identifiers are quoted by the search layer too; the
+        // sanitized parts stay inside the same slop phrase.
+        assert_eq!(
+            rewrite_near_in_group("\"301-785-402-0\" near[2] gamma"),
+            "\"301 785 402 0 gamma\"~2"
+        );
+        // Unbound quoted units degrade to their plain tokens, as before.
+        assert_eq!(rewrite_near_in_group("\"alpha beta\""), "alpha beta");
+        assert_eq!(
+            rewrite_near_in_group("\"alpha beta\" near[3]"),
+            "alpha beta"
+        );
     }
 
     #[test]
@@ -2564,7 +2831,7 @@ mod tests {
 
         let pdf = ContentFilters {
             ext: Some("pdf".to_string()),
-            size: None,
+            ..Default::default()
         };
         assert_eq!(
             index
@@ -2577,6 +2844,7 @@ mod tests {
         let small_pdf = ContentFilters {
             ext: Some("PDF".to_string()),
             size: Some(RangeOp::Lt(100)),
+            ..Default::default()
         };
         let hits = index.search_groups_filtered(
             &[(FieldKind::Content, "needle")],
@@ -2594,7 +2862,7 @@ mod tests {
             None,
             &ContentFilters {
                 ext: Some("pdf".to_string()),
-                size: None,
+                ..Default::default()
             },
         );
         assert_eq!(folded.len(), 2, "folded tier must honor pushdown too");

@@ -100,6 +100,7 @@ fn install_signal_handlers() {}
 fn main() {
     // The daemon owns the index and the crawl on Linux; the GUI's allocator
     // settings do not cross a process boundary.
+    kensaku_lib::util::process::disable_onnx_telemetry();
     kensaku_lib::util::memory::configure_allocator();
     install_signal_handlers();
     let config_dir = KensakuConfig::config_dir();
@@ -210,11 +211,26 @@ fn agent_policy(manager: &Arc<IndexerManager>) -> kensaku_lib::agent::AgentPolic
     }
 }
 
-/// Paths from a snippet batch that the agent policy permits and that are
-/// actually indexed. Denied entries are dropped, so a batch fails closed.
-fn allowed_snippet_paths(manager: &Arc<IndexerManager>, paths: Vec<String>) -> Vec<String> {
-    let policy = agent_policy(manager);
-    kensaku_lib::agent::filter_agent_read_paths(&policy.roots, &policy.excluded_extensions, paths)
+/// Paths from a snippet batch that the caller may read and that are actually
+/// indexed. Agent callers also get the scope and credential denylist applied;
+/// the trusted GUI path still requires index membership but not the agent
+/// restriction. Denied entries are dropped, so a batch fails closed.
+fn allowed_snippet_paths(
+    manager: &Arc<IndexerManager>,
+    paths: Vec<String>,
+    enforce_agent_scope: bool,
+) -> Vec<String> {
+    let paths = if enforce_agent_scope {
+        let policy = agent_policy(manager);
+        kensaku_lib::agent::filter_agent_read_paths(
+            &policy.roots,
+            &policy.excluded_extensions,
+            paths,
+        )
+    } else {
+        paths
+    };
+    paths
         .into_iter()
         .filter(|path| is_indexed(manager, path))
         .collect()
@@ -260,30 +276,42 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
 
         let result = match method {
             "ping" => Ok(json!({"ok": true, "protocol_version": 1})),
-            "health" => match manager.state_json() {
-                Ok(state) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "db": true,
-                    "index": state["content_index_ready"].as_bool().unwrap_or(false),
-                    "model": state["active_model_id"].as_u64().is_some(),
-                    "state": state,
-                })),
-                Err(e) => Ok(json!({
-                    "ok": true,
-                    "daemon": true,
-                    "protocol_version": 1,
-                    "pid": std::process::id(),
-                    "watcher_ok": manager.watcher_ok(),
-                    "db": false,
-                    "index": false,
-                    "model": false,
-                    "error": e,
-                })),
-            },
+            "health" => {
+                // state_json() samples the unit count before this handler
+                // reads the crawl flag. A crawl that finishes in between
+                // would otherwise pair its earlier (possibly zero) count
+                // with crawling=false, and Health would diagnose a populated
+                // index as missing units. Report a scan that overlaps either
+                // sample as still crawling.
+                let crawling_before = manager.is_crawling();
+                let crawling = || crawling_before || manager.is_crawling();
+                match manager.state_json() {
+                    Ok(state) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": true,
+                        "index": state["content_index_ready"].as_bool().unwrap_or(false),
+                        "model": state["active_model_id"].as_u64().is_some(),
+                        "state": state,
+                    })),
+                    Err(e) => Ok(json!({
+                        "ok": true,
+                        "daemon": true,
+                        "protocol_version": 1,
+                        "pid": std::process::id(),
+                        "watcher_ok": manager.watcher_ok(),
+                        "crawling": crawling(),
+                        "db": false,
+                        "index": false,
+                        "model": false,
+                        "error": e,
+                    })),
+                }
+            }
             "get_stats" => kensaku_lib::commands::stats_for(manager),
             "get_home_data" => kensaku_lib::commands::home_data_for(manager)
                 .and_then(|data| serde_json::to_value(data).map_err(|e| e.to_string())),
@@ -365,6 +393,9 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     Ok(json!({"started": true}))
                 }
             }
+            "rebuild" => Arc::clone(manager)
+                .rebuild_all()
+                .map(|()| json!({"started": true})),
             "rescan" => {
                 // GUI-initiated re-scan of the watched folders. Unlike the
                 // MCP `reindex` tool this is not gated on
@@ -376,14 +407,29 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                 // would either use stale watched dirs or, worse, the default
                 // pre-setup roots if setup finished while the daemon was up.
                 let _ = manager.apply_config(KensakuConfig::load());
-                // A cancelled first scan may still be finishing its last
-                // files; starting now would hit the running gate and do
-                // nothing, so wait for it to end.
-                manager.start_indexing_when_idle();
-                Ok(json!({"started": true}))
+                // If the content index could not be opened at startup, a
+                // plain rescan returns success without ever starting; rebuild
+                // to reopen it. Otherwise keep the existing index and just
+                // crawl/watcher-restart non-destructively.
+                let index_writable = manager
+                    .content_index
+                    .read()
+                    .as_ref()
+                    .is_some_and(|index| index.is_writable());
+                if index_writable {
+                    // A cancelled first scan may still be finishing its last
+                    // files; starting now would hit the running gate and do
+                    // nothing, so wait for it to end.
+                    manager.start_indexing_when_idle();
+                    Ok(json!({"started": true}))
+                } else {
+                    Arc::clone(manager)
+                        .rebuild_all()
+                        .map(|()| json!({"started": true}))
+                }
             }
             "cancel_setup_scan" => manager.cancel_setup_scan().map(|()| json!({"ok": true})),
-            "search" => {
+            "search" | "search_full" => {
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
                 let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -391,23 +437,30 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     .get("snippets")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let policy = agent_policy(manager);
-                policy.scope_query(query).and_then(|query| {
-                    let response = if let Some(start_after) =
+                // `search` is the agent-facing RPC and enforces the configured
+                // scope. The GUI owns the full index and asks for `search_full`
+                // explicitly; an agent root limit must never hide the user's
+                // own files from the app.
+                let policy = (method == "search").then(|| agent_policy(manager));
+                let query = match policy.as_ref() {
+                    Some(policy) => policy.scope_query(query),
+                    None => Ok(query.to_string()),
+                };
+                query.and_then(|query| {
+                    let mut response = if let Some(start_after) =
                         params.get("start_after").and_then(|v| v.as_str())
                     {
                         manager.search_page_after(&query, limit, start_after, with_snippets)
                     } else {
                         manager.search_page(&query, limit, offset, with_snippets)
                     }?;
-                    let mut response = response;
-                    response
-                        .results
-                        .retain(|result| policy.path_allowed(&result.path));
+                    if let Some(policy) = policy.as_ref() {
+                        policy.restrict_response(&mut response, offset);
+                    }
                     serde_json::to_value(response).map_err(|e| e.to_string())
                 })
             }
-            "get_snippets" => {
+            "get_snippets" | "get_snippets_full" => {
                 let paths: Vec<String> = params
                     .get("paths")
                     .and_then(|v| v.as_array())
@@ -419,7 +472,7 @@ fn handle_client(stream: LocalSocketStream, token: &str, manager: &Arc<IndexerMa
                     })
                     .unwrap_or_default();
                 let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let paths = allowed_snippet_paths(manager, paths);
+                let paths = allowed_snippet_paths(manager, paths, method == "get_snippets");
                 serde_json::to_value(kensaku_lib::commands::compute_snippets(paths, query))
                     .map_err(|e| e.to_string())
             }

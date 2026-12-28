@@ -1625,7 +1625,7 @@ pub fn snippet_for_path(path: &Path, query: &str) -> Option<String> {
         file.take(SNIPPET_READ_LIMIT)
             .read_to_end(&mut buffer)
             .ok()?;
-        let text = crate::indexer::extract::text::decode_utf16_bom(&buffer)
+        let text = crate::indexer::extract::text::decode_utf16_bom_preview(&buffer)
             .unwrap_or_else(|| String::from_utf8_lossy(&buffer).into_owned());
         return ContentIndex::extract_snippet_from_text(&text, query);
     }
@@ -2597,6 +2597,32 @@ mod tests {
         let snippet = snippet_for_path(&path, "utf16-needle");
         let _ = fs::remove_file(&path);
         assert_eq!(snippet.as_deref(), Some(line));
+    }
+
+    #[test]
+    fn utf16_surrogate_pair_at_preview_limit_keeps_snippet() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kensaku-utf16-boundary-{}-{nanos}.ps1",
+            std::process::id()
+        ));
+        let mut text = String::from("boundary-needle ");
+        while text.encode_utf16().count() < 32766 {
+            text.push('a');
+        }
+        text.push('😀'); // the high surrogate lands on the last unit of the 64 KB preview
+        text.push_str(" tail");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        let snippet = snippet_for_path(&path, "boundary-needle");
+        let _ = fs::remove_file(&path);
+        assert!(snippet.is_some_and(|s| s.starts_with("boundary-needle")));
     }
 
     #[test]

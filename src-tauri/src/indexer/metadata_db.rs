@@ -7,6 +7,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Version of the extension admission list in [`MetadataDb::open_at`].
+///
+/// Bump it when extensions are added to the content index so existing rows for
+/// those files are queued for a one-time re-read.
+const CONTENT_ADMISSION_VERSION: &str = "2";
+
 /// Durable metadata store backed by SQLite.
 ///
 /// The connection is wrapped in a `Mutex` because `rusqlite::Connection` is
@@ -168,7 +174,6 @@ impl MetadataDb {
         // them and leave the files name-only. Queue them once; this is
         // independent of CONTENT_SCHEMA_VERSION so existing v4 indexes
         // migrate without rebuilding unrelated content.
-        const CONTENT_ADMISSION_VERSION: &str = "2";
         let stored_admission: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'content_admission_version'",
@@ -177,21 +182,20 @@ impl MetadataDb {
             )
             .ok();
         if stored_admission.as_deref() != Some(CONTENT_ADMISSION_VERSION) {
-            if let Err(e) = conn.execute(
-                "UPDATE nodes SET content_pending = 1
-                 WHERE is_dir = 0 AND lower(extension) IN ('ps1','bat','scala','dart')",
-                [],
-            ) {
+            let migrated = conn.unchecked_transaction().and_then(|tx| {
+                tx.execute(
+                    "UPDATE nodes SET content_pending = 1
+                     WHERE is_dir = 0 AND lower(extension) IN ('ps1','bat','scala','dart')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('content_admission_version', ?1)",
+                    [CONTENT_ADMISSION_VERSION],
+                )?;
+                tx.commit()
+            });
+            if let Err(e) = migrated {
                 eprintln!("[Kensaku] Failed to queue new content extensions: {}", e);
-            }
-            if let Err(e) = conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('content_admission_version', ?1)",
-                [CONTENT_ADMISSION_VERSION],
-            ) {
-                eprintln!(
-                    "[Kensaku] Failed to record content admission version: {}",
-                    e
-                );
             }
         }
 
@@ -2051,6 +2055,91 @@ mod tests {
                     .content_pending,
                 "the backfill must only run once"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_admission_backfill_retries_on_a_later_open() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kensaku-metadata-admission-retry-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp db dir");
+        let db_path = dir.join("metadata.db");
+        let script = dir.join("script.ps1");
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("open temp db");
+            db.upsert(&entry(&script, false)).expect("insert row");
+            let conn = db.conn.lock();
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'content_admission_version'",
+                [],
+            )
+            .expect("drop marker");
+            conn.execute(
+                "CREATE TRIGGER block_admission BEFORE UPDATE OF content_pending ON nodes
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                [],
+            )
+            .expect("create trigger");
+        }
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("reopen with failing update");
+            let loaded = db.load_all().expect("load nodes");
+            assert!(
+                !loaded
+                    .iter()
+                    .find(|e| e.path == script)
+                    .unwrap()
+                    .content_pending
+            );
+            let marker: Option<String> = db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'content_admission_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            assert_eq!(
+                marker, None,
+                "a failed backfill must not record the version"
+            );
+        }
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw connection");
+            conn.execute("DROP TRIGGER block_admission", [])
+                .expect("drop trigger");
+        }
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("reopen after trigger dropped");
+            let loaded = db.load_all().expect("load nodes");
+            assert!(
+                loaded
+                    .iter()
+                    .find(|e| e.path == script)
+                    .unwrap()
+                    .content_pending
+            );
+            let marker: Option<String> = db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'content_admission_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            assert_eq!(marker.as_deref(), Some(CONTENT_ADMISSION_VERSION));
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -2118,6 +2118,45 @@ mod tests {
             let conn = rusqlite::Connection::open(&db_path).expect("open raw connection");
             conn.execute("DROP TRIGGER block_admission", [])
                 .expect("drop trigger");
+            conn.execute(
+                "CREATE TRIGGER block_admission_marker BEFORE INSERT ON meta
+                 WHEN NEW.key = 'content_admission_version'
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                [],
+            )
+            .expect("create marker trigger");
+        }
+
+        {
+            let db = MetadataDb::open_at(&db_path).expect("reopen with failing marker write");
+            let loaded = db.load_all().expect("load nodes");
+            assert!(
+                !loaded
+                    .iter()
+                    .find(|e| e.path == script)
+                    .unwrap()
+                    .content_pending,
+                "a failed marker write must not leave rows pending"
+            );
+            let marker: Option<String> = db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'content_admission_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            assert_eq!(
+                marker, None,
+                "a failed marker write must not record the version"
+            );
+        }
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw connection");
+            conn.execute("DROP TRIGGER block_admission_marker", [])
+                .expect("drop marker trigger");
         }
 
         {
